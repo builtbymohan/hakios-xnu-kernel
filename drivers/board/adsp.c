@@ -501,6 +501,7 @@ mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
 static void
 ring_aop(void)
 {
+	wr(ipcc.base + IPCC_ENABLE, IPCC_AOP << 16 | 0);
 	wr(ipcc.base + IPCC_SEND, IPCC_AOP << 16 | 0);
 }
 
