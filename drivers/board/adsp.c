@@ -1482,7 +1482,9 @@ step_start(void)
 		return false;
 	}
 	rails_asked = true;
-	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
+	uint32_t adsp_noaop = 0;
+	PE_parse_boot_argn("adsp_noaop", &adsp_noaop, sizeof(adsp_noaop));
+	if (!adsp_noaop && !mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
