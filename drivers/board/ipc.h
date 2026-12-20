@@ -38,7 +38,7 @@
 #define QMP_OUR_BOX             0x38
 #define QMP_UP                  0x0000ffffu
 #define QMP_DOWN                0xffff0000u
-#define QMP_MESSAGE             96              /* what Linux sends, whatever the text's length */
+#define QMP_MESSAGE             64              /* what Linux sends, whatever the text's length */
 #define QMP_BOXES_FROM          0x3c            /* the mailboxes lie after the words above */
 
 /*
