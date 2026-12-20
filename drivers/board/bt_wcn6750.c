@@ -1364,7 +1364,7 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each */
 	bt_sleep_ms(50);
 	gpio_set(W->enable, true);
-	bt_sleep_ms(50);
+	bt_sleep_ms(500);
 	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(W->sw_ctrl));
 	uart_say("powered");
 	/* what the lines did while the controller came up (a break, a stray byte) out of the FIFO (Linux reopens the port) */
