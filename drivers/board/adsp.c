@@ -702,12 +702,13 @@ rails(uint32_t level)
 static bool
 rails_locked(uint32_t level)
 {
-	static const char *const names[2] = { "lcx.lvl", "lmx.lvl" };
-	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
+	static const char *const names[3] = { "lcx.lvl", "lmx.lvl", "xo.lvl" };
+	uint32_t addresses[3] = { 0, 0, 0 }, values[3] = { 0, 0, 0 }, done = 0;
 	uint64_t began;
 
-	for (unsigned r = 0; r < 2; r++) {
-		int position = level == 0 ? 0 : rail_position(names[r], level, &addresses[r]);
+	for (unsigned r = 0; r < 3; r++) {
+		uint32_t want = r == 2 && level ? 1 : level;
+		int position = level == 0 ? 0 : rail_position(names[r], want, &addresses[r]);
 
 		if (level == 0) {
 			rail_position(names[r], 0, &addresses[r]);
@@ -723,7 +724,7 @@ rails_locked(uint32_t level)
 	    addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
 	hold();
-	const char *problem = darwin_rpmh_send_rsc(rsc.base, darwin_board()->rpmh.tcs_offset, addresses, values, 2);
+	const char *problem = darwin_rpmh_send_rsc(rsc.base, darwin_board()->rpmh.tcs_offset, addresses, values, 3);
 	printf("adsp: %u: RPMh %s\n", step, problem ? problem : "HAS DONE IT");
 	return problem == NULL;
 }
