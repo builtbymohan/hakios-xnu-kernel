@@ -516,6 +516,9 @@ mailbox_open(void)
 		printf("adsp: %u: not a mailbox this knows\n", step);
 		return false;
 	}
+	for (unsigned i = 0; i < 16; i++) {
+		printf("adsp: %u: mailbox desc[%u] @%#x = %#x\n", step, i, i * 4, rd(aoss.base + i * 4));
+	}
 	box = get(&aoss, "our mailbox", QMP_OUR_BOX);
 	size = get(&aoss, "our mailbox's size", QMP_OUR_BOX_SIZE);
 	if (!qmp_box_usable(box, size, aoss.size)) {
