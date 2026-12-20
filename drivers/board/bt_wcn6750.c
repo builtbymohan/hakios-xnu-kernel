@@ -533,7 +533,8 @@ engine_ready(void)
 static bool
 uart_init(bool flow)
 {
-	uint32_t tx_depth = (rd(SE(SE_HW_PARAM_0)) >> 16) & 0x3f, rx_depth = (rd(SE(SE_HW_PARAM_1)) >> 16) & 0x3f;
+	uint32_t qup_ver = rd(qup + QUP_HW_VER), dmask = (qup_ver >> 28 > 3 || (qup_ver >> 28 == 3 && (qup_ver >> 16 & 0xfff) >= 10)) ? 0xff : 0x3f;
+	uint32_t tx_depth = (rd(SE(SE_HW_PARAM_0)) >> 16) & dmask, rx_depth = (rd(SE(SE_HW_PARAM_1)) >> 16) & dmask;
 	uint32_t divider = source_hz / (baud * sampling);
 
 	if (tx_depth < 4 || rx_depth < 4 || ((rd(SE(SE_HW_PARAM_0)) >> 24) & 0x3f) != 32) {
@@ -621,7 +622,7 @@ transmit_failed(void)
 static bool
 transmit(const uint8_t *bytes, unsigned length)
 {
-	uint32_t depth = (rd(SE(SE_HW_PARAM_0)) >> 16) & 0x3f;
+	uint32_t qup_ver = rd(qup + QUP_HW_VER), depth = (rd(SE(SE_HW_PARAM_0)) >> 16) & ((qup_ver >> 28 > 3 || (qup_ver >> 28 == 3 && (qup_ver >> 16 & 0xfff) >= 10)) ? 0xff : 0x3f);
 
 	wr(SE(SE_GENI_M_IRQ_CLEAR), 0xffffffff);
 	wr(SE(SE_UART_TX_TRANS_LEN), length);
