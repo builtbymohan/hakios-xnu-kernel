@@ -1156,7 +1156,7 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 			/* chenfeng AW882xx: reset 76 (0x35), 152 (0x34), spksw 98 */
 			gpio_output(76, true, PULL_NONE, 2);
 			gpio_output(152, true, PULL_NONE, 2);
-			gpio_output(98, true, PULL_NONE, 2);
+			gpio_output(98, false, PULL_NONE, 2);
 			say("speaker: resets 76/152 and spksw 98 driven high\n");
 			delay_for_interval(50, NSEC_PER_MSEC);
 		}
