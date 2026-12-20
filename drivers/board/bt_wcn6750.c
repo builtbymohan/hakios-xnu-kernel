@@ -51,6 +51,7 @@
 #include "mmio.h"
 #include "time.h"
 #include "qcom_cc.h"
+#include "rpmh.h"
 #include "bt_hci.h"
 #include "bt_wcn6750_qca.h"
 
@@ -159,22 +160,7 @@ static const struct darwin_board *board_row;
 #define UART_RX_WM              2               /* words in the RX FIFO that interrupt (qcom_geni_serial.c) */
 #define BAUD_START              115200u         /* the controller's ROM's, and the host's until bt_baud= says more */
 
-/* RPMh (cmd-db.c, rpmh-rsc.c): the regulators by name, written through the first "active" command slot set */
-#define TCS(r)                  (rsc + 0xd00 + (r))
-#define TCS_IRQ_ENABLE          0x00
-#define TCS_IRQ_STATUS          0x04
-#define TCS_IRQ_CLEAR           0x08
-#define TCS_WAIT_FOR_COMPLETION 0x10
-#define TCS_CONTROL             0x14
-#define TCS_CONTROL_ENABLE      (1u << 16)
-#define TCS_CONTROL_TRIGGER     (1u << 24)
-#define TCS_STATUS              0x18            /* 0 while busy */
-#define TCS_CMD_ENABLE          0x1c
-#define TCS_CMD_MSGID(n)        (0x30 + 20 * (n))
-#define TCS_CMD_ADDR(n)         (0x34 + 20 * (n))
-#define TCS_CMD_DATA(n)         (0x38 + 20 * (n))
-#define MSGID_WRITE_4_BYTES     0x10008
-#define MSGID_RESPONSE          0x100
+/* RPMh: shared sender in rpmh.h (layout by RSC version; cliffs is v3, own v2 copy read status 0 forever) */
 #define VRM_VOLTAGE             0
 #define VRM_ENABLE              4
 #define VRM_MODE                8
@@ -296,57 +282,14 @@ rpmh_address(const char *name)
 }
 
 static bool
-rpmh_wait(uint32_t reg, uint32_t mask, uint32_t value)
-{
-	for (int i = 0; i < 2000; i++) {
-		if ((rd(TCS(reg)) & mask) == value) {
-			return true;
-		}
-		sleep_us(100);
-	}
-	say("bt: RPMh: register %#x stays %#x\n", reg, rd(TCS(reg)));
-	return false;
-}
-
-/* Up to three writes to RPMh, done when this returns true (as board/fts.c, under the slot set's lock) */
-static bool
 rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
-	uint32_t irq_enable;
-	bool done;
-
-	darwin_rpmh_lock();
-	irq_enable = rd(TCS(TCS_IRQ_ENABLE));
-	for (int i = 0; rd(TCS(TCS_STATUS)) == 0; i++) {
-		if (i > 2000) {
-			darwin_rpmh_unlock();
-			say("bt: RPMh: the command slots stay busy\n");
-			return false;
-		}
-		sleep_us(100);
+	const char *problem = darwin_rpmh_send_shared(rsc, darwin_board()->rpmh.tcs_offset, address, data, count, false);
+	if (problem != NULL) {
+		say("bt: RPMh: %s
+", problem);
 	}
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_IRQ_CLEAR), 1);
-	for (unsigned i = 0; i < count; i++) {
-		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
-		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
-		wr(TCS(TCS_CMD_DATA(i)), data[i]);
-	}
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
-	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);
-	wr(TCS(TCS_IRQ_ENABLE), irq_enable | 1);        /* (the status bit follows the enable; the interrupt stays masked) */
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
-	done = rpmh_wait(TCS_IRQ_STATUS, 1, 1);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CMD_ENABLE), 0);
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), 0);
-	wr(TCS(TCS_IRQ_CLEAR), 1);
-	wr(TCS(TCS_IRQ_ENABLE), irq_enable);
-	darwin_rpmh_unlock();
-	return done;
+	return problem == NULL;
 }
 
 /* Every supply found in the command database, and a regulator ("VRM", 4 in bits 19:16) */
