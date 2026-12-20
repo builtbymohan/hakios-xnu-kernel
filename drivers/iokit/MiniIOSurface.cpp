@@ -2014,6 +2014,17 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	IOLockLock(gSurfaceLock);
 	ref = findRef(right->surface->sid, false);
 	known = ref != NULL;
+	{
+		/* chenfeng swipe-home: backboardd ogl push_surface assertion -- same surface returned as new view
+		 * through another user client of same process; remember pid+sid so repeats are known. */
+		static struct { int pid; uint32_t sid; } seen[512];
+		static unsigned seen_next;
+		int pid = proc_selfpid();
+		bool was_seen = false;
+		for (unsigned i = 0; i < 512; i++) if (seen[i].pid == pid && seen[i].sid == right->surface->sid) was_seen = true;
+		known = known || was_seen;
+		if (!was_seen) { seen[seen_next].pid = pid; seen[seen_next].sid = right->surface->sid; seen_next = (seen_next + 1) % 512; }
+	}
 	if (ref == NULL) {
 		ref = addRef(right->surface);
 	}

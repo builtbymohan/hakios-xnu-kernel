@@ -51,7 +51,7 @@ overlay_files() {
 	for place in "${OVERLAY_PLACES[@]}"; do
 		dir=${place%%:*} prefix=${place#*:}
 		[ -d "$REPO_DIR/$dir" ] || continue
-		(cd "$REPO_DIR/$dir" && find . -type f ! -name README.md ! -name Kconfig | sed 's|^\./||' | LC_ALL=C sort) |
+		(cd "$REPO_DIR/$dir" && find . -type f ! -name README.md ! -name Kconfig ! -name wlfw_ath11k.h | sed 's|^\./||' | LC_ALL=C sort) |
 			awk -v d="$dir" -v p="$prefix" '{ printf "%s/%s\t%s/%s\n", d, $0, p, $0 }'
 	done
 }
@@ -78,7 +78,7 @@ die() { echo "${0##*/}: $*" >&2; exit 1; }
 # KCONFIG_FRAGMENTS: tools/gen_headers.py. The touch
 # firmware's header is matched by a pattern: a tree made before the drivers' files were renamed has it
 # under its older name, and it is still the build's, not a change of someone's.)
-TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/focaltech_fw.h /bsd/dev/board/board_table.h /bsd/dev/board/kconfig.h '*.orig' '*.rej')
+TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/focaltech_fw.h /bsd/dev/board/wlfw_ath11k.h /bsd/dev/board/board_table.h /bsd/dev/board/kconfig.h '*.orig' '*.rej')
 
 # tree_excludes DIR: tell the tree's git which files are the build's. Written anew each time, so that
 # a tree made before the list grew learns of what was added.

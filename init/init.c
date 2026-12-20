@@ -2476,15 +2476,29 @@ main(int argc, char **argv, char **envp)
 	clock_rtc();
 	forget_old_modulation();
 	boot_arg_preferences();
-	test_files();
-	test_writable();
-	test_memory();
-	test_processes();
-	test_dynamic();
-	test_devices();
-	test_time();
+	/*
+	 * The checks are the bring-up harness, not part of booting: on an
+	 * installed dual boot (dualboot=1) they cost seconds of console
+	 * listing and flash reads before launchd, every start. Run them
+	 * there only when asked (init_tests=1); RAM bring-up runs keep them.
+	 */
+	{
+		const char *dual = boot_arg("dualboot");
+		const char *tests = boot_arg("init_tests");
 
-	printf("\n=== %d checks, %d failed ===\n", checks, failures);
+		if (dual != NULL && dual[0] == '1' && !(tests != NULL && tests[0] == '1')) {
+			printf("\n=== init: checks skipped (dualboot; init_tests=1 runs them) ===\n");
+		} else {
+			test_files();
+			test_writable();
+			test_memory();
+			test_processes();
+			test_dynamic();
+			test_devices();
+			test_time();
+			printf("\n=== %d checks, %d failed ===\n", checks, failures);
+		}
+	}
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
 	configure_inject();

@@ -10,6 +10,9 @@
 
 #include <stdint.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
+
+extern lck_mtx_t darwin_scm_lock;       /* soc.c: TrustZone takes one SCM call at a time (Linux: qcom_scm's mutex) */
 
 #define SCM_FAST                (1ull << 31)            /* answered at once; without it a call may be preempted */
 #define SCM_64                  (1ull << 30)
@@ -75,12 +78,14 @@ darwin_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 {
 	int status = SCM_BUSY;
 
+	lck_mtx_lock(&darwin_scm_lock);
 	for (int tries = 0; tries < SCM_BUSY_TRIES && status == SCM_BUSY; tries++) {
 		if (tries != 0) {
 			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
 		}
 		status = darwin_scm_once(function, arguments, first, second, third, answer);
 	}
+	lck_mtx_unlock(&darwin_scm_lock);
 	return status;
 }
 

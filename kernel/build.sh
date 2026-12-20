@@ -62,6 +62,24 @@ if [ ! -f "$FW" ]; then
 	log "stub $FW (no FocalTech firmware)"
 	focaltech_stub > "$FW"
 fi
+# ath11k's WLFW descriptions (tools/mk-wlfw.sh, from kernel/lx/build.sh fetch): gitignored in the
+# repository, so the overlay does not carry them; put them in the tree here. wlfw.c includes the
+# header under __has_include, so a build made without it has no dependency on it and make would
+# keep the "exchange is not built in" stub when the header appears: touch wlfw.c whenever the
+# header appears, changes or goes away, so the next compile is the one the header says.
+WLFW_SRC=$DARWIN_TREE/drivers/board/wlfw_ath11k.h
+WLFW_DST=$XNU_SRC/bsd/dev/board/wlfw_ath11k.h
+if [ -f "$WLFW_SRC" ]; then
+	if ! cmp -s "$WLFW_SRC" "$WLFW_DST"; then
+		cp "$WLFW_SRC" "$WLFW_DST"
+		touch "$XNU_SRC/bsd/dev/board/wlfw.c"
+		log "wlfw_ath11k.h into the tree; wlfw.c touched (wifi_step=15's exchange)"
+	fi
+elif [ -f "$WLFW_DST" ]; then
+	rm -f "$WLFW_DST"
+	touch "$XNU_SRC/bsd/dev/board/wlfw.c"
+	log "wlfw_ath11k.h gone from the tree; wlfw.c touched (the stub again)"
+fi
 # the board table: a row for every device package that is there now (arch/arm64/boot/dts/ of the repository and
 # DARWIN_DEVICES). Made anew each build and put in the tree only when it differs, so that a build with
 # the same boards recompiles nothing for it.

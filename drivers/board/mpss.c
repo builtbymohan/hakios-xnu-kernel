@@ -100,6 +100,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 extern lck_mtx_t darwin_aop_mailbox_lock;
 extern lck_mtx_t darwin_smem_alloc_lock;
 extern lck_mtx_t darwin_rsc_lock;            /* RPMh's sequencer, shared with the other DSP's driver */
+extern lck_mtx_t darwin_scm_lock;            /* TrustZone: one SCM call at a time (soc.c) */
 
 static LCK_GRP_DECLARE(mpss_lock_group, "darwin-mpss");
 
@@ -1362,6 +1363,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	uint64_t session = 0;
 
 	function |= SCM_64 | SCM_SIP;
+	lck_mtx_lock(&darwin_scm_lock);
 	printf("mpss: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
@@ -1382,6 +1384,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		if (x0 != SCM_INTERRUPTED) {
 			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
 			*answer = x1;
+			lck_mtx_unlock(&darwin_scm_lock);
 			return (int32_t)x0;
 		}
 	}
@@ -1389,6 +1392,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	(void)arguments, (void)fourth, (void)session;
 #endif
 	printf("mpss: %u: TrustZone keeps saying the call was interrupted\n", step);
+	lck_mtx_unlock(&darwin_scm_lock);
 	return -1;
 }
 

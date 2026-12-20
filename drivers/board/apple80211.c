@@ -180,8 +180,11 @@ struct apple80211_assoc {
 /*
  * The kind of authentication a join asks for (auth_upper), a bit each. 2 and 8 are WPA and WPA2 with a passphrase
  * (apple80211_var.h), what the station does. The others below were read out of IO80211 and eapolclient of iOS 16.7 by
- * the OnePlus Nord 2 port; that Darwin 26 and 27 number them the same is not known. The layout of the request itself
- * is the same there up to the key (its kind at 0x40, the passphrase at 0x48).
+ * the OnePlus Nord 2 port; Darwin 27 does not number them the same: on chenfeng every join wifid built -- WPA2 with a
+ * passphrase and open alike, of networks whose beacons say RSN -- carried auth_upper 0x1, which the table below first
+ * took for enterprise and refused them all. 0x1 is therefore not refused: the station joins by the key the request
+ * carries and the access point's own elements, and says itself why a network cannot be joined. Nor is the key laid
+ * out as 16.5's was: see join_key().
  */
 #define AUTH_UPPER_PASSPHRASE   (0x2u | 0x8u)
 
@@ -192,7 +195,7 @@ static const struct {
 	{ 0x1000, "WPA3 Personal (SAE)", "the radio's firmware leaves SAE's exchange to the host, and the station has none" },
 	{ 0x0400, "WPA2 with a passphrase and SHA-256 (PSK-SHA256)", "the station's handshake is HMAC-SHA1's alone, and the "
 	  "protected management frames this kind comes with are not done" },
-	{ 0x1 | 0x4 | 0x80 | 0x800 | 0x4000 | 0x8000, "an enterprise network (802.1X)", "the station has no EAP" },
+	{ 0x4 | 0x80 | 0x800 | 0x4000 | 0x8000, "an enterprise network (802.1X)", "the station has no EAP" },
 };
 
 /*
@@ -644,7 +647,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	}
 	what->passive = asked->scan_type == 2;
-	what->dwell_ms = asked->dwell_ms;
+	what->dwell_ms = asked->dwell_ms ? asked->dwell_ms : 50; /* chenfeng: radio default all-channel scan 6.5 s, join waited behind repeated scans */
 	/* (more channels than there is room to name: every channel) */
 	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
 		unsigned frequency = channel_frequency(&asked->channels[i]);
@@ -677,6 +680,189 @@ out:
 	return error;
 }
 
+/*
+ * Darwin 27's join does not lay the key out as 16.5's did. On chenfeng a WPA2 join arrived with the word at 0x3c
+ * holding 1 and the word at 0x40 holding 32, where 16.5 keeps the key's length and kind: read that way it is "a key
+ * of kind 32, 1 bytes" and was refused. 1 is a version and 32 a length (the PMK's), so the length sits at 0x40 and
+ * the kind is one of the words beside it -- at 0x38, or at 0x44 with the key itself four bytes later, or the kind
+ * is numbered anew (1 at 0x3c) with the key where it always was. Which it is is told by the words themselves and by
+ * where the key's bytes end, and the words are said in the log (never the name, the access point or the key) so a
+ * run settles it. The 16.5 layout is tried first, as before.
+ */
+static uint32_t
+assoc_word(const struct apple80211_assoc *asked, unsigned offset)
+{
+	uint32_t word;
+
+	memcpy(&word, (const uint8_t *)asked + offset, sizeof(word));
+	return word;
+}
+
+/*
+ * The name and the access point of a join. Darwin 27's key sits four bytes later than 16.5's (kind at 0x44, key at
+ * 0x4c, settled on chenfeng), and the whole request from the name's length on is shifted by those four bytes with it:
+ * length at 0x10, name at 0x14, access point at 0x34, key version at 0x3c. Read at 16.5's offsets the name began with
+ * its own length word and was heard in no scan. There is no channel in a join to shift; the station scans for the
+ * name. Which layout a request is in is told by the name's bytes: a length that fits and no zero byte inside the name.
+ * The shifted reading is taken only when it fits and 16.5's does not, or the key's words are the shifted shape.
+ */
+static bool
+name_fits(const struct apple80211_assoc *asked, unsigned length_offset, unsigned name_offset)
+{
+	uint32_t length = assoc_word(asked, length_offset);
+	const uint8_t *name = (const uint8_t *)asked + name_offset;
+
+	if (length == 0 || length > 32) {
+		return false;
+	}
+	for (uint32_t i = 0; i < length; i++) {
+		if (name[i] == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+join_name(const struct apple80211_assoc *asked, struct darwin_sta_join *what)
+{
+	bool shifted = name_fits(asked, 0x10, 0x14) &&
+	    (!name_fits(asked, 0x0c, 0x10) ||
+	    (assoc_word(asked, 0x3c) == 1 && assoc_word(asked, 0x44) != 0 && assoc_word(asked, 0x40) != 0));
+	unsigned length_offset = shifted ? 0x10 : 0x0c;
+	unsigned name_offset = shifted ? 0x14 : 0x10;
+	unsigned bssid_offset = shifted ? 0x34 : 0x30;
+	uint32_t length = assoc_word(asked, length_offset);
+
+	what->ssid_length = length <= sizeof(what->ssid) ? (uint8_t)length : 0;
+	if (what->ssid_length != 0) {
+		memcpy(what->ssid, (const uint8_t *)asked + name_offset, what->ssid_length);
+	}
+	memcpy(what->bssid, (const uint8_t *)asked + bssid_offset, sizeof(what->bssid));
+	darwin_say("apple80211: a join's name read as %s: %u bytes\n",
+	    shifted ? "Darwin 27's, four bytes later" : "16.5's", what->ssid_length);
+}
+
+/* the key at this offset is a passphrase of this length: typed characters, and nothing after them */
+static bool
+key_is_passphrase(const struct apple80211_assoc *asked, unsigned offset, uint32_t length)
+{
+	const uint8_t *key = (const uint8_t *)asked + offset;
+
+	if (length < 8 || length > 63 || offset + length > sizeof(*asked)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < length; i++) {
+		if (key[i] < 0x20 || key[i] > 0x7e) {
+			return false;
+		}
+	}
+	return offset + length >= sizeof(*asked) || key[length] == 0;
+}
+
+/* the key at this offset is the PMK: 32 bytes, not a run of zeroes, and nothing after them */
+static bool
+key_is_pmk(const struct apple80211_assoc *asked, unsigned offset)
+{
+	const uint8_t *key = (const uint8_t *)asked + offset;
+	unsigned nonzero = 0;
+
+	if (offset + 32 > sizeof(*asked)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 32; i++) {
+		nonzero += key[i] != 0;
+	}
+	if (nonzero < 24 || (key[28] | key[29] | key[30] | key[31]) == 0) {
+		return false;
+	}
+	for (unsigned i = 32; i < 36 && offset + i < sizeof(*asked); i++) {
+		if (key[i] != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* one reading of the key: its kind, its length, and where its bytes are */
+struct key_reading {
+	uint32_t cipher, length;
+	unsigned offset;                        /* of the key's bytes in the request */
+	const char *layout;
+};
+
+static bool
+key_reading_fits(const struct apple80211_assoc *asked, const struct key_reading *reading)
+{
+	return reading->cipher == CIPHER_PASSPHRASE ? key_is_passphrase(asked, reading->offset, reading->length) :
+	    reading->cipher == CIPHER_PMK && reading->length == 32 && key_is_pmk(asked, reading->offset);
+}
+
+/*
+ * The key of a join, into what the station is asked: open when there is none, WPA2 with the passphrase or its key.
+ * False when it is a kind the station does not take, which the caller refuses and says.
+ */
+static bool
+join_key(const struct apple80211_assoc *asked, struct darwin_sta_join *what)
+{
+	/* the readings, in the order they are believed: 16.5's, then Darwin 27's as its words suggest */
+	const struct key_reading readings[] = {
+		{ assoc_word(asked, 0x40), assoc_word(asked, 0x3c), 0x48, "16.5" },
+		{ assoc_word(asked, 0x38), assoc_word(asked, 0x40), 0x48, "kind at 0x38, length at 0x40" },
+		{ assoc_word(asked, 0x44), assoc_word(asked, 0x40), 0x4c, "kind at 0x44, key at 0x4c" },
+		/* the kind numbered anew: 1 at 0x3c beside a length of 32 is the PMK, its bytes where they always were */
+		{ CIPHER_PMK, assoc_word(asked, 0x40), 0x48, "kind 1 at 0x3c, length at 0x40" },
+	};
+
+	/* no key: 16.5's length zero, and at 0x40 either nothing or a kind with no length beside it */
+	if (asked->key_length == 0 && (assoc_word(asked, 0x40) == 0 || assoc_word(asked, 0x40) == CIPHER_PMK ||
+	    assoc_word(asked, 0x40) == CIPHER_PASSPHRASE)) {
+		what->security = DARWIN_STA_OPEN;
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(readings) / sizeof(readings[0]); i++) {
+		const struct key_reading *reading = &readings[i];
+		const uint8_t *key = (const uint8_t *)asked + reading->offset;
+
+		/* the last reading is believed only of the shape it was seen in: a version's 1 at 0x3c */
+		if (i == sizeof(readings) / sizeof(readings[0]) - 1 && assoc_word(asked, 0x3c) != 1) {
+			break;
+		}
+		/* 16.5's reading is believed on its words alone, as before; Darwin 27's must fit the key's bytes too */
+		if (i == 0 ? !(reading->cipher == CIPHER_PASSPHRASE && reading->length >= 8 && reading->length <= 63) &&
+		    !(reading->cipher == CIPHER_PMK && reading->length == 32) : !key_reading_fits(asked, reading)) {
+			continue;
+		}
+		what->security = DARWIN_STA_WPA2_PSK;
+		if (reading->cipher == CIPHER_PASSPHRASE) {
+			what->passphrase_length = (uint8_t)reading->length;
+			memcpy(what->passphrase, key, reading->length);
+		} else {
+			memcpy(what->pmk, key, sizeof(what->pmk));
+		}
+		darwin_say("apple80211: a join's key read as %s: kind %u, %u bytes at %#x\n", reading->layout,
+		    reading->cipher, reading->length, reading->offset);
+		return true;
+	}
+	return false;
+}
+
+/* a join's words, for the log: the header's, with the name, the access point and the key left out */
+static void
+say_join_words(const struct apple80211_assoc *asked, uint32_t request_length)
+{
+	unsigned printable = 0, nonzero = 0;
+
+	for (unsigned i = 0; i < 64; i++) {
+		printable += asked->key[i] >= 0x20 && asked->key[i] <= 0x7e;
+		nonzero += asked->key[i] != 0;
+	}
+	darwin_say("apple80211: a join of %u bytes: words 00:%#x 04:%#x 08:%#x 0c:%#x 38:%#x 3c:%#x 40:%#x 44:%#x; "
+	    "the key's 64 bytes at 0x48 hold %u nonzero, %u printable\n", request_length, assoc_word(asked, 0x00),
+	    assoc_word(asked, 0x04), assoc_word(asked, 0x08), assoc_word(asked, 0x0c), assoc_word(asked, 0x38),
+	    assoc_word(asked, 0x3c), assoc_word(asked, 0x40), assoc_word(asked, 0x44), nonzero, printable);
+}
+
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
@@ -689,14 +875,18 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+	/* as much of the request as there is room for: Darwin 27's key may sit four bytes later than 16.5's */
+	if (asked == NULL || what == NULL ||
+	    (error = copyin(request->req_data, asked, request->req_len < sizeof(*asked) ? request->req_len : sizeof(*asked))) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
+	say_join_words(asked, request->req_len);
+	join_name(asked, what);
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+	    what->ssid_length, what->bssid[0] | what->bssid[1] | what->bssid[2] | what->bssid[3] | what->bssid[4] |
+	    what->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
 	/*
 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
@@ -707,23 +897,11 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;
 		goto out;
 	}
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+	if (what->ssid_length == 0) {
 		error = EINVAL;
 		goto out;
 	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
-		what->security = DARWIN_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
-		what->security = DARWIN_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
-		what->security = DARWIN_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
-	} else {
+	if (!join_key(asked, what)) {
 		darwin_say("apple80211: A JOIN WITH A KEY OF KIND %u (%u bytes) IS REFUSED: the station takes a passphrase of 8 to 63 "
 		    "bytes (kind 10) or its key of 32 (kind 6), nothing else (WEP is not done)\n", asked->key_cipher, asked->key_length);
 		error = EINVAL;

@@ -627,6 +627,8 @@ cat > $T/etc/rc.jobs <<'EOF'
 /bin/ps -A
 # (with wifi=1: en0 configured by configd's own Wi-Fi service, or else DHCP asked for it; without, nothing)
 /darwin/bin/net_test wifi
+/darwin/bin/dropbear -F -E -s -p 22 -r /darwin/etc/ssh/dropbear_ed25519_host_key -D /darwin/etc/ssh &
+/darwin/bin/net_test announce en0 5 &
 /darwin/bin/net_test waitaddr en0 60
 /bin/ps -A
 /darwin/bin/net_test waitaddr en0 60

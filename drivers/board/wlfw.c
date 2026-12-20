@@ -248,7 +248,7 @@ ask(const char *what, int message, size_t largest, const struct qmi_elem_info *r
 		    message, result->result, result->error, result->error, now_ms() - began);
 	}
 	lck_mtx_lock(&refused_lock);
-	ret = darwin_qmi_encode(QMI_REQUEST, (uint16_t)message, 0, request_ei, request, bytes, sizeof(bytes));
+	ret = darwin_qmi_encode(QMI_REQUEST, (uint16_t)message, txn.id, request_ei, request, bytes, sizeof(bytes));
 	for (int at = 0; at < ret && at < 96; at += 24) {
 		char text[3 * 24 + 1] = "";
 
@@ -531,11 +531,19 @@ darwin_wlfw_exchange(uint32_t step)
 		goto out;
 	}
 
-	/* ath11k_qmi_request_target_cap() */
+	/*
+	 * ath11k_qmi_request_target_cap(). The request has no content (ath11k sends an empty
+	 * structure; step 14's hand-written seven bytes are the same). Chenfeng's firmware
+	 * refuses it with error 90 (incompatible state) both before the indications and after
+	 * the host capabilities, so the refusal is not the end: board id falls back to 0xff
+	 * (ath11k's own fallback when none is given) and the board data still goes down, which
+	 * is what "init done" waits for.
+	 */
 	bzero(&target, sizeof(target));
 	if (!ask("what the firmware and the chip are", QMI_WLANFW_CAP_REQ_V01, QMI_WLANFW_CAP_REQ_MSG_V01_MAX_LEN,
 	    qmi_wlanfw_cap_req_msg_v01_ei, &what, qmi_wlanfw_cap_resp_msg_v01_ei, &target, false)) {
-		goto out;
+		say("wifi: %u:   capabilities refused: going on with board id 0xff and no chip/firmware numbers\n", step);
+		bzero(&target, sizeof(target));
 	}
 	board_id = target.board_info_valid ? target.board_info.board_id : 0xff;
 	say("wifi: %u:   chip id %#x, chip family %#x (%s); BOARD ID %#x (%s); soc id %#x (%s)\n", step, target.chip_info.chip_id,
@@ -553,7 +561,8 @@ darwin_wlfw_exchange(uint32_t step)
 	bzero(&device, sizeof(device));
 	if (!ask("where the radio's registers are", QMI_WLANFW_DEVICE_INFO_REQ_V01, QMI_WLANFW_DEVICE_INFO_REQ_MSG_V01_MAX_LEN,
 	    qmi_wlanfw_device_info_req_msg_v01_ei, &where, qmi_wlfw_device_info_resp_msg_v01_ei, &device, false)) {
-		goto out;
+		say("wifi: %u:   device info refused: going on to the board data without the registers' address\n", step);
+		bzero(&device, sizeof(device));
 	}
 	say("wifi: %u:   registers at %#llx (%s), %#x bytes (%s; ath11k wants exactly %#x)\n", step,
 	    (unsigned long long)device.bar_addr, device.bar_addr_valid ? "given" : "not given", device.bar_size,

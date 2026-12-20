@@ -700,13 +700,113 @@ join_kinds_not_built(void)
 	/* a kind whose number is not known is left to the station, as before */
 	assoc.auth_upper = 0x2000;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "a kind not known");
+	/* Darwin 27's wifid asks 0x1 of WPA2-with-a-passphrase and open joins alike (chenfeng): not enterprise */
+	assoc.auth_upper = 0x1;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 5 &&
+	    asked_join.security == DARWIN_STA_WPA2_PSK, "0x1 with a passphrase: WPA2");
+	assoc.key_length = 0;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 6 &&
+	    asked_join.security == DARWIN_STA_OPEN, "0x1 with no key: open");
 
 	/* a key of a kind the station does not take (WEP's 104 bits): refused, and said */
 	assoc.auth_upper = 0;
 	assoc.key_cipher = 2;
 	assoc.key_length = 13;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "WEP");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 6, "WEP");
 	CHECK(strstr(log_text, "A JOIN WITH A KEY OF KIND 2 (13 bytes) IS REFUSED") != NULL, "and said: %s", log_text);
+}
+
+/*
+ * Darwin 27's join lays the key out otherwise than 16.5's: on chenfeng the word at 0x3c held 1 and the word at 0x40
+ * held 32, where 16.5 keeps the key's length and kind. Each reading of that shape is taken, the key's own bytes
+ * telling them apart, and the header's words are said in the log with neither the name nor the key among them.
+ */
+static void
+join_key_layouts(void)
+{
+	struct apple80211_assoc assoc;
+	uint8_t pmk[32];
+
+	for (unsigned i = 0; i < sizeof(pmk); i++) {
+		pmk[i] = (uint8_t)(0xa0 + i);
+	}
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "home", 4);
+	assoc.auth_upper = 0x1;
+
+	/* the kind at 0x38, a version's 1 at 0x3c, the PMK's length at 0x40, its bytes at 0x48 */
+	*(uint32_t *)((uint8_t *)&assoc + 0x38) = CIPHER_PMK;
+	*(uint32_t *)((uint8_t *)&assoc + 0x3c) = 1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x40) = 32;
+	memcpy(assoc.key, pmk, sizeof(pmk));
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 1 &&
+	    asked_join.security == DARWIN_STA_WPA2_PSK && asked_join.passphrase_length == 0 &&
+	    memcmp(asked_join.pmk, pmk, sizeof(pmk)) == 0, "kind at 0x38: the PMK");
+	CHECK(strstr(log_text, "words 00:") != NULL && strstr(log_text, "home") == NULL,
+	    "the header's words said, the name not: %s", log_text);
+
+	/* the kind at 0x44 and the key four bytes later */
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "home", 4);
+	assoc.auth_upper = 0x1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x3c) = 1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x40) = 32;
+	*(uint32_t *)((uint8_t *)&assoc + 0x44) = CIPHER_PMK;
+	memcpy((uint8_t *)&assoc + 0x4c, pmk, sizeof(pmk));
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 &&
+	    memcmp(asked_join.pmk, pmk, sizeof(pmk)) == 0, "kind at 0x44: the PMK at 0x4c");
+
+	/* a passphrase in that layout */
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "home", 4);
+	assoc.auth_upper = 0x1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x3c) = 1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x40) = 12;
+	*(uint32_t *)((uint8_t *)&assoc + 0x44) = CIPHER_PASSPHRASE;
+	memcpy((uint8_t *)&assoc + 0x4c, "secretpass12", 12);
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3 &&
+	    asked_join.passphrase_length == 12 && memcmp(asked_join.passphrase, "secretpass12", 12) == 0,
+	    "kind at 0x44: the passphrase at 0x4c");
+	CHECK(strstr(log_text, "secretpass12") == NULL, "the passphrase not in the log");
+
+	/* the kind numbered anew: 1 at 0x3c, the length at 0x40, the PMK where it always was */
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "home", 4);
+	assoc.auth_upper = 0x1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x3c) = 1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x40) = 32;
+	memcpy(assoc.key, pmk, sizeof(pmk));
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4 &&
+	    memcmp(asked_join.pmk, pmk, sizeof(pmk)) == 0, "kind 1 at 0x3c: the PMK");
+
+	/* Darwin 27 whole: the name and access point four bytes later too (length 0x10, name 0x14, bssid 0x34) */
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.auth_upper = 0x1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x0c) = 8;
+	*(uint32_t *)((uint8_t *)&assoc + 0x10) = 4;
+	memcpy((uint8_t *)&assoc + 0x14, "home", 4);
+	memcpy((uint8_t *)&assoc + 0x34, "\x02\x11\x22\x33\x44\x55", 6);
+	*(uint32_t *)((uint8_t *)&assoc + 0x3c) = 1;
+	*(uint32_t *)((uint8_t *)&assoc + 0x40) = 32;
+	*(uint32_t *)((uint8_t *)&assoc + 0x44) = CIPHER_PMK;
+	memcpy((uint8_t *)&assoc + 0x4c, pmk, sizeof(pmk));
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 5 &&
+	    asked_join.ssid_length == 4 && memcmp(asked_join.ssid, "home", 4) == 0 &&
+	    memcmp(asked_join.bssid, "\x02\x11\x22\x33\x44\x55", 6) == 0 &&
+	    memcmp(asked_join.pmk, pmk, sizeof(pmk)) == 0, "Darwin 27 shifted: name, access point and PMK");
+	CHECK(strstr(log_text, "home") == NULL, "the shifted name not in the log");
+
+	/* and no key at all in that shape is still an open network */
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.ssid_length = 4;
+	memcpy(assoc.ssid, "cafe", 4);
+	assoc.auth_upper = 0x1;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 6 &&
+	    asked_join.security == DARWIN_STA_OPEN, "no key: open");
 }
 
 /* what the card says it can do: WPA2 among it, and neither protected management frames (52) nor SAE (75), not done */
@@ -733,7 +833,8 @@ main(int argc, char **argv)
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
-		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
+		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built },
+		{ "join_key_layouts", join_key_layouts }, { "capabilities", capabilities },
 	};
 
 	if (argc < 2) {

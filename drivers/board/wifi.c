@@ -893,6 +893,92 @@ spmi_read(int channel, uint8_t reg, uint8_t *bytes, uint32_t count)
 	return problem;
 }
 
+
+/*
+ * The radio's LF sleep clock (dt: alt_sleep_clk on a PMIC GPIO, func1, output, no pull,
+ * power-source 0): the WCN6750's PMU takes its low-frequency clock from that pin, and
+ * without it the firmware asserts in whal_wmac_transition_to_fw_control at the first
+ * (11d) scan -- seen on chenfeng 2026-12-20 (PMK8550 gpio3), and upstream on Milos
+ * WCN6755 with the same assert, fixed by the same pinctrl. Android applies it as the
+ * PMIC pinctrl's default state; the boot chain here does not, so it is set before the
+ * DSP is started, when the board says which PMIC GPIO it is (wifi { } sleep-clock:
+ * SPMI slave << 8 | peripheral). Register layout: Linux pinctrl-spmi-gpio.c; the LV/MV
+ * subtypes (0x10..0x15) take the function in the output-source register, the others in
+ * MODE_CTL beside the direction.
+ */
+static bool
+sleep_clock_on(void)
+{
+	uint16_t id = darwin_board()->wifi.sleep_clock;
+	vm_offset_t write;
+	uint8_t type_subtype[2], before[8], after[8];
+	const char *problem;
+	bool ours = false, lv_mv;
+	int channel = -1;
+
+	if (id == 0) {
+		return true;		/* the board says none: as the boot chain left it */
+	}
+	if (arb.version == 0 && !darwin_spmi_map(&arb)) {
+		printf("wifi: %u: no PMIC arbiter this knows: the radio's sleep clock (PMIC GPIO %#x) is not set\n", step, id);
+		return false;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = darwin_spmi_channel_map(&arb, n);
+		if (map != 0 && SPMI_ID_OF(map) == id &&
+		    (channel = (int)n, darwin_spmi_channel_owner(&arb, n) == arb.system)) {
+			ours = true;
+			break;
+		}
+	}
+	channel = spmi_channel(id);
+	if (channel < 0 || !ours || (write = darwin_spmi_map_write(&arb, (uint32_t)channel)) == 0) {
+		printf("wifi: %u: the radio's sleep clock PMIC GPIO %#x: %s\n", step, id,
+		    channel < 0 ? "no channel of the arbiter is it" : "its channel is not ours to write");
+		return false;
+	}
+	if ((problem = spmi_read(channel, 0x04, type_subtype, 2)) != NULL || type_subtype[0] != 0x10 ||
+	    (problem = spmi_read(channel, 0x40, before, 8)) != NULL) {
+		printf("wifi: %u: the radio's sleep clock PMIC GPIO %#x: %s (type %#x subtype %#x)\n", step, id,
+		    problem ? problem : "not a GPIO", type_subtype[0], type_subtype[1]);
+		return false;
+	}
+	lv_mv = type_subtype[1] >= 0x10 && type_subtype[1] <= 0x15;
+	/* VIN0, no pull, func1 out (LV/MV: source register; else MODE_CTL), enabled last */
+	{
+		const struct { uint8_t reg, value; } writes[] = {
+			{ 0x41, 0 }, { 0x42, 5 },
+			{ 0x44, 2 },			/* LV/MV only, skipped below otherwise */
+			{ 0x40, (uint8_t)(lv_mv ? 1 : 0x14) },	/* output; non-LV/MV: func1 beside it */
+			{ 0x46, 0x80 },
+		};
+		for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+			if (writes[i].reg == 0x44 && !lv_mv) {
+				continue;
+			}
+			darwin_spmi_lock();
+			problem = darwin_spmi_write(write, writes[i].reg, writes[i].value);
+			darwin_spmi_unlock();
+			if (problem != NULL) {
+				printf("wifi: %u: the radio's sleep clock PMIC GPIO %#x register %#x: %s\n", step, id,
+				    writes[i].reg, problem);
+				return false;
+			}
+		}
+	}
+	if ((problem = spmi_read(channel, 0x40, after, 8)) != NULL) {
+		printf("wifi: %u: the radio's sleep clock PMIC GPIO %#x does not read back: %s\n", step, id, problem);
+		return false;
+	}
+	printf("wifi: %u: the radio's sleep clock: PMIC GPIO %#x (type %#x subtype %#x%s) func1 output, "
+	    "registers 0x40..0x47 %02x %02x %02x %02x %02x %02x %02x %02x -> %02x %02x %02x %02x %02x %02x %02x %02x\n",
+	    step, id, type_subtype[0], type_subtype[1], lv_mv ? ", LV/MV" : "",
+	    before[0], before[1], before[2], before[3], before[4], before[5], before[6], before[7],
+	    after[0], after[1], after[2], after[3], after[4], after[5], after[6], after[7]);
+	return after[0] == (lv_mv ? 1 : 0x14) && after[1] == 0 && after[2] == 5 &&
+	    (!lv_mv || after[4] == 2) && after[6] == 0x80;
+}
+
 /*
  * Where the PMICs have their regulators is not in the device tree (on this phone they are
  * RPMh's to switch, and the tree knows them by RPMh's names only), so the arbiter's table is
@@ -1871,6 +1957,9 @@ step_start(void)
 	if (!image_written || our_box == 0) {
 		printf("wifi: %u: the image is not in place, or the mailbox not open\n", step);
 		return false;
+	}
+	if (!sleep_clock_on()) {
+		return false;		/* without its LF clock the firmware asserts at the first scan */
 	}
 	PE_parse_boot_argn("wifi_wait", &wait_seconds, sizeof(wait_seconds));
 	bzero(&last, sizeof(last));
@@ -3371,7 +3460,7 @@ smmu_look(void)
  * everything read back as written (but two bits that the SMMU does not keep), and the radio
  * then read and wrote the memory it was shown without a fault.
  */
-#define RADIO_ADDRESSES         0xa0000000ull
+#define RADIO_ADDRESSES         (darwin_board()->wifi.radio_addresses ? darwin_board()->wifi.radio_addresses : 0xa0000000ull)
 #define RADIO_ADDRESSES_SIZE    0x10000000u
 #define RADIO_TABLES            32              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
@@ -3385,7 +3474,7 @@ smmu_look(void)
  * tree's node for it, a register of the GIC that raises the SPI whose number is written; the
  * node's interrupts are SPI 768..799, so vector v is the GIC's number 800 + v.
  */
-#define RADIO_MSI_REGISTER      0x17a10040ull
+#define RADIO_MSI_REGISTER      (darwin_board()->wifi.msi_register ? darwin_board()->wifi.msi_register : 0x17a10040ull)
 #define RADIO_FIRST_SPI         768u
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define SMMU_SGFSYNR0           0x050

@@ -386,6 +386,33 @@ class Check(Sandbox):
         path.write_text(original.replace('"cpufreq-epss"', '"bluetooth-wcn-uart"'))
         self.assertIn('feature "bluetooth-wcn-uart" needs bluetooth { }', self.problems())
 
+    def test_bt_wcn6750_wiring_is_validated_and_generated(self):
+        # redwood's wiring, as its board.dts now carries it (the driver's old constants)
+        fixture = {'serial_engine': 0x99c000, 'wrapper': 0x9c0000, 'clocks': [0x17004, 0x17008, 0x1785c],
+                   'clock_source': 0x17860, 'vote_register': 0x52008, 'votes': [9, 8, 6, 7, 17],
+                   'uart_pins': [28, 29, 30, 31], 'uart_function': 1, 'enable': 85, 'sw_ctrl': 86,
+                   'interrupt': 608, 'supplies': ['ldob19', 'smpb7', 'smpb1', 'smpb8', 'smpc1', 'ldoc11'],
+                   'supply_mv': [1800, 824, 1872, 1256, 2200, 2800]}
+        problems = boards.Problems()
+        boards.bt_wcn6750_problems('bt-wcn6750', fixture, problems)
+        self.assertFalse(problems)
+        for key, value in (('uart_pins', [40, 41, 42, 42]), ('enable', 28), ('sw_ctrl', 85), ('interrupt', 1024),
+                           ('votes', [3, 0, 2, 1, 1]), ('supply_mv', [1800]), ('supplies', ['ldob7', 'ldob7'])):
+            bad = dict(fixture, **{key: value})
+            problems = boards.Problems()
+            boards.bt_wcn6750_problems('bt-wcn6750', bad, problems)
+            self.assertTrue(problems, key)
+        path = self.dir / 'devices/phone/board.dts'
+        original = path.read_text()
+        path.write_text(original + '/ {\n' + boards.show_text({'bt_wcn6750': fixture}) + '};\n')
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.bt_wcn6750 = {', table)
+        self.assertIn('.interrupt = 0x260,', table)
+        self.assertIn('.supply_count = 6, .supplies = { "ldob19", "smpb7", "smpb1", "smpb8", "smpc1", "ldoc11" },', table)
+        path.write_text(original.replace('"cpufreq-epss"', '"bluetooth-wcn6750"'))
+        self.assertIn('feature "bluetooth-wcn6750" needs bt-wcn6750 { }', self.problems())
+
     def test_numbers_read_as_dtc_reads_them(self):
         self.assertEqual(boards.boardfile.numbers('<010 0x10 16 0 0X1f>', 1), [8, 16, 16, 0, 31])
         for bad in ('<08>', '<0x>', '<1a>'):

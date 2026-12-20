@@ -25,9 +25,17 @@ What it takes to write:
     /dev/block/by-name/darwin being that partition, whose number, name, start and size in sysfs and whose
     size by blockdev say the same. Anything else: no write.
   - the blocks lie inside the system part. Anything else: no write.
-  - the write goes to /dev/block/by-name/darwin only, by dd with seek and count in blocks of 4096, from a
-    copy of the image on the phone whose sha256 has been checked; in the same shell, right before dd,
-    the name is checked again to be darwin's node, of darwin's size. Never the whole unit or anything else.
+  - the write goes to /dev/block/by-name/darwin only, by dd with seek and count in blocks of 4096, a chunk
+    at a time (DARWIN_CHUNK_MIB, 64 MiB unless set): one adb push of a whole system image (5.6 GiB)
+    fails part-way ('65544-byte write failed: Undefined error: 0'), and on chenfeng even a 256 MiB push
+    dropped USB ('failed to read copy response: EOF', then 'no devices/emulators found'). The phone need
+    never hold more than one chunk. A disconnect anywhere -- push, sha256, dd, read-back -- waits for the
+    device to come back (DARWIN_WAIT_SECS, 180 unless set; adb's server is restarted once while waiting)
+    and retries with backoff (DARWIN_ATTEMPTS, 8 unless set). Each chunk's copy on the phone has its
+    sha256 checked before its dd, and the chunk in place is sha256-checked after; in the same shell,
+    right before dd, the name is checked again to be darwin's node, of darwin's size. Never the whole
+    unit or anything else. A chunk already in place whole is skipped, so re-running the same write after
+    a disconnect (or Ctrl-C) resumes where it stopped instead of starting over.
   - afterwards the blocks are read back and their sha256 has to be the image's.
 
 Every attempt, refused or done, goes into logs/darwin-write.log.
@@ -39,18 +47,29 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
-import boards  # noqa: E402
+try:
+    import boards  # noqa: E402
+except ModuleNotFoundError as e:
+    # boards.py sits beside boardfile.py/devicetree.py in tools/; one of them missing
+    # means this checkout is not the whole tree (a partial/wrong-branch reset), not a
+    # path problem here -- say so instead of a bare traceback.
+    sys.exit(f'darwin-write: {e.name} is missing beside tools/boards.py: '
+             'this checkout is incomplete, fetch and reset it whole, then retry')
 
 NAME = 'darwin'
 BS = 4096
 SYSTEM_END = 2042368            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
 DEV = '/dev/block/by-name/darwin'
 TMP = '/data/local/tmp/darwin-write.img'
+CHUNK_BLOCKS = max(1, int(os.environ.get('DARWIN_CHUNK_MIB', '64'))) * (1 << 20) // BS
+ATTEMPTS = max(1, int(os.environ.get('DARWIN_ATTEMPTS', '8')))
+WAIT_SECS = max(0, int(os.environ.get('DARWIN_WAIT_SECS', '180')))
 LOG = os.path.join(ROOT, 'logs', 'darwin-write.log')
 
 
@@ -93,19 +112,100 @@ def log(line):
     print('darwin-write: ' + line)
 
 
+DISCONNECT = ('no devices/emulators found', 'device offline', 'device not found',
+              'failed to read copy response', 'eof', 'connection reset', 'broken pipe',
+              'transport endpoint', 'undefined error')
+
+
+def is_disconnect(text):
+    """adb lost the phone (USB drop), as opposed to the phone refusing: worth waiting and retrying."""
+    t = (text or '').lower()
+    return any(m in t for m in DISCONNECT)
+
+
+def backoff(attempt):
+    """Seconds to wait before retry number attempt (1-based): 2, 5, 10, 20, then 30."""
+    return (2, 5, 10, 20)[attempt - 1] if attempt <= 4 else 30
+
+
+_wait_failed_at = 0.0
+
+
+def wait_for_device(reason):
+    """Wait until adb sees the phone again, restarting adb's server once on the way. Refused if it never does.
+
+    A wait that just timed out is not repeated in full by the next caller for a minute, so the layers
+    of retry here cannot stack into hours when the phone is simply unplugged.
+    """
+    global _wait_failed_at
+    if time.time() - _wait_failed_at < 60:
+        raise Refused('the phone did not come back (%s)' % reason)
+    deadline = time.time() + WAIT_SECS
+    restarted = False
+    waited = 0
+    while True:
+        try:
+            r = subprocess.run(['adb', 'get-state'], capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout.strip() == 'device':
+                _wait_failed_at = 0.0
+                if waited:
+                    log('the phone is back after %d s (%s)' % (waited, reason))
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if time.time() >= deadline:
+            _wait_failed_at = time.time()
+            raise Refused('the phone did not come back within %d s (%s): check the cable, then re-run the '
+                          'same command -- chunks already written are skipped' % (WAIT_SECS, reason))
+        if not waited:
+            log('adb lost the phone (%s); waiting up to %d s for it to come back' % (reason, WAIT_SECS))
+        if waited >= 30 and not restarted:
+            restarted = True
+            log('still no phone after %d s; restarting the adb server' % waited)
+            try:
+                subprocess.run(['adb', 'kill-server'], capture_output=True, timeout=15)
+                subprocess.run(['adb', 'start-server'], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        time.sleep(2)
+        waited += 2
+
+
 def phone(script, binary=False):
-    """Run a script in the phone's root shell (on its standard input, as flash-fingerprint.sh does)."""
-    r = subprocess.run(['adb', 'shell', 'su -c sh'], input=script.encode(), capture_output=True, timeout=3600)
-    if r.returncode != 0:
-        raise Refused('the phone said %d: %s' % (r.returncode, (r.stdout + r.stderr).decode(errors='replace')[-400:]))
-    return r.stdout if binary else r.stdout.decode(errors='replace')
+    """Run a script in the phone's root shell (on its standard input, as flash-fingerprint.sh does).
+
+    Retried across a USB disconnect: every script run here is safe to run again (reads, rm, and dd of
+    the same bytes to the same blocks), so a drop mid-script just waits for the phone and re-runs it.
+    """
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            r = subprocess.run(['adb', 'shell', 'su -c sh'], input=script.encode(), capture_output=True,
+                               timeout=3600)
+        except subprocess.TimeoutExpired:
+            r = None
+        if r is not None and r.returncode == 0:
+            return r.stdout if binary else r.stdout.decode(errors='replace')
+        text = '' if r is None else (r.stdout + r.stderr).decode(errors='replace')
+        if attempt == ATTEMPTS or not (r is None or is_disconnect(text)):
+            raise Refused('the phone said %s: %s' % ('nothing (timed out)' if r is None else r.returncode,
+                                                     text[-400:]))
+        wait_for_device('shell attempt %d' % attempt)
+        time.sleep(backoff(attempt))
 
 
 def phone_bytes(command):
-    r = subprocess.run(['adb', 'exec-out', 'su -c "%s"' % command], capture_output=True, timeout=600)
-    if r.returncode != 0:
-        raise Refused('reading from the phone: exit %d' % r.returncode)
-    return r.stdout
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            r = subprocess.run(['adb', 'exec-out', 'su -c "%s"' % command], capture_output=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            r = None
+        if r is not None and r.returncode == 0:
+            return r.stdout
+        text = '' if r is None else r.stderr.decode(errors='replace')
+        if attempt == ATTEMPTS or not (r is None or is_disconnect(text)):
+            raise Refused('reading from the phone: exit %s' % ('timed out' if r is None else r.returncode))
+        wait_for_device('read attempt %d' % attempt)
+        time.sleep(backoff(attempt))
 
 
 def check_gpt(raw):
@@ -249,11 +349,105 @@ def prepare(image, block):
     return count
 
 
+def chunks(count, chunk_blocks=CHUNK_BLOCKS):
+    """count blocks as (offset, blocks) pieces of at most chunk_blocks, covering it exactly."""
+    return [(off, min(chunk_blocks, count - off)) for off in range(0, count, chunk_blocks)]
+
+
+def chunk_digest(image, off, count, index, total):
+    """sha256 of one chunk of the image, read from the image itself."""
+    h = hashlib.sha256()
+    with open(image, 'rb') as f:
+        f.seek(off * BS)
+        left = count * BS
+        while left > 0:
+            b = f.read(min(1 << 20, left))
+            if not b:
+                raise Refused('%s ended inside chunk %d of %d' % (image, index, total))
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
+
+
+def in_place(block, off, count, digest):
+    """Is this chunk already written whole? That is what makes a re-run resume."""
+    try:
+        return phone_sum(block + off, count) == digest
+    except Refused:
+        return False
+
+
+def write_chunk(image, block, off, count, index, total):
+    """One chunk: skip it if already in place, else push it, check its sha256 on the phone, dd it in,
+    and check the chunk in place. A USB disconnect at any point waits for the phone and retries."""
+    digest = chunk_digest(image, off, count, index, total)
+    if in_place(block, off, count, digest):
+        log('chunk %d of %d: darwin blocks %d..%d already written whole; skipped (resume)' % (
+            index, total, block + off, block + off + count - 1))
+        return
+    fd, local = tempfile.mkstemp(prefix='darwin-write-chunk-')
+    try:
+        with os.fdopen(fd, 'wb') as out, open(image, 'rb') as f:
+            f.seek(off * BS)
+            left = count * BS
+            while left > 0:
+                b = f.read(min(1 << 20, left))
+                if not b:
+                    raise Refused('%s ended inside chunk %d of %d' % (image, index, total))
+                out.write(b)
+                left -= len(b)
+        last = ''
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                wait_for_device('chunk %d of %d, attempt %d' % (index, total, attempt))
+                r = subprocess.run(['adb', 'push', local, TMP], capture_output=True, text=True, timeout=1800)
+                if r.returncode != 0:
+                    raise Refused('push: %s' % (r.stderr.strip() or r.stdout.strip() or 'exit %d' % r.returncode))
+                there = phone('sha256sum %s\n' % TMP).split()[0]
+                if there != digest:
+                    raise Refused('sha256 on the phone is %s, not %s' % (there, digest))
+                dd = ('dd if=%s of=%s bs=%d seek=%d count=%d conv=notrunc,fsync'
+                      % (TMP, DEV, BS, block + off, count))
+                out = phone(guarded(dd))
+                if not in_place(block, off, count, digest):
+                    raise Refused('the chunk in place does not sha256 to %s' % digest)
+                log('chunk %d of %d: darwin blocks %d..%d written and verified (%s)' % (
+                    index, total, block + off, block + off + count - 1, ' '.join(out.split())))
+                return
+            except subprocess.TimeoutExpired:
+                last = 'push timed out'
+            except Refused as e:
+                last = str(e)
+                if in_place(block, off, count, digest):     # the dd landed before the drop
+                    log('chunk %d of %d: darwin blocks %d..%d written whole despite: %s' % (
+                        index, total, block + off, block + off + count - 1, last))
+                    return
+            if attempt < ATTEMPTS:
+                log('chunk %d of %d: attempt %d failed (%s); waiting, then trying again' % (
+                    index, total, attempt, last[-300:]))
+                try:
+                    wait_for_device('chunk %d of %d' % (index, total))
+                except Refused:
+                    pass                                    # the next attempt waits again, then refuses
+                time.sleep(backoff(attempt))
+        raise Refused('chunk %d of %d never arrived whole after %d attempts (%s); re-run the same '
+                      'command to resume -- chunks already written are skipped'
+                      % (index, total, ATTEMPTS, last[-300:]))
+    finally:
+        os.unlink(local)
+        try:
+            phone('rm -f %s\n' % TMP)
+        except Refused:
+            pass                                            # a leftover chunk file harms nothing; next push overwrites
+
+
 def cmd_plan(image, block, write=False):
     count = prepare(image, block)
     who = identity()
     digest = sha256_file(image)
-    dd = 'dd if=%s of=%s bs=%d seek=%d count=%d conv=notrunc,fsync' % (TMP, DEV, BS, block, count)
+    pieces = chunks(count)
+    dd = ('dd if=%s of=%s bs=%d seek=BLOCK count=CHUNK conv=notrunc,fsync, %d chunks of at most %d blocks'
+          % (TMP, DEV, BS, len(pieces), CHUNK_BLOCKS))
     log('%s: %s (%d blocks, sha256 %s) at darwin blocks %d..%d (bytes %d..%d); %s; would run: %s' % (
         'write' if write else 'plan', image, count, digest, block, block + count - 1, block * BS,
         (block + count) * BS - 1, who, dd))
@@ -261,31 +455,14 @@ def cmd_plan(image, block, write=False):
         return
     if os.environ.get('DARWIN_WRITE') != 'yes':
         raise Refused('DARWIN_WRITE=yes is not set: nothing written')
-    try:
-        there = phone('sha256sum %s\n' % TMP).split()[0]
-    except Refused:
-        there = ''
-    if there != digest:
-        r = subprocess.run(['adb', 'push', image, TMP], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise Refused('adb push: ' + r.stderr.strip())
-        try:
-            there = phone('sha256sum %s\n' % TMP).split()[0]
-        except Refused as e:
-            raise Refused('checking the copy on the phone: ' + str(e))
-    try:
-        if there != digest:
-            raise Refused('the copy on the phone has sha256 %s, not %s' % (there, digest))
-        identity()                                   # once more, right before the write
-        out = phone(guarded(dd))
-        log('dd: ' + ' '.join(out.split()))
-        back = phone_sum(block, count)
-        log('read back blocks %d..%d: sha256 %s -- %s' % (block, block + count - 1, back,
-                                                          'the same' if back == digest else 'DIFFERENT'))
-        if back != digest:
-            raise Refused('what was read back is not what was written')
-    finally:
-        phone('rm -f %s\n' % TMP)
+    identity()                                       # once more, right before the write
+    for index, (off, n) in enumerate(pieces, 1):
+        write_chunk(image, block, off, n, index, len(pieces))
+    back = phone_sum(block, count)
+    log('read back blocks %d..%d: sha256 %s -- %s' % (block, block + count - 1, back,
+                                                      'the same' if back == digest else 'DIFFERENT'))
+    if back != digest:
+        raise Refused('what was read back is not what was written')
 
 
 def cmd_zero(block, count):
@@ -306,6 +483,15 @@ def cmd_zero(block, count):
 def cmd_selftest():
     """The refusals: each must refuse, and none of them reaches the phone's dd."""
     ok = True
+    for count, size, want in ((1, 4, [(0, 1)]), (4, 4, [(0, 4)]), (9, 4, [(0, 4), (4, 4), (8, 1)]),
+                              (1372072, CHUNK_BLOCKS, None)):
+        got = chunks(count, size)
+        good = got == want if want is not None else (
+            sum(n for _, n in got) == count and all(n <= size for _, n in got)
+            and [off for off, _ in got] == [sum(n for _, n in got[:i]) for i in range(len(got))])
+        log('selftest: %d blocks in chunks of %d: %d chunks, %s' % (count, size, len(got),
+                                                                    'covering it exactly' if good else 'WRONG'))
+        ok &= good
     for block, count, why in ((SYSTEM_END - 1, 2, 'one block into the kernel\'s part'),
                               (SYSTEM_END, 1, 'the kernel\'s first block'),
                               (BLOCKS - 100, 256, 'past darwin\'s end'), (BLOCKS, 1, 'right after darwin'),
@@ -323,6 +509,15 @@ def cmd_selftest():
             log('selftest: block %r was NOT refused' % s)
         except Refused as e:
             log('selftest: block %r refused: %s' % (s, e))
+    for text, want in (('adb: error: failed to read copy response: EOF', True),
+                       ('adb: no devices/emulators found', True), ('device offline', True),
+                       ('REFUSED: /dev/block/sda32 123', False), ('sha256sum: not found', False)):
+        got = is_disconnect(text)
+        log('selftest: %r is %sa disconnect' % (text, '' if got else 'not '))
+        ok &= got == want
+    log('selftest: backoff %s; chunk %d blocks (%d MiB), %d attempts, wait %d s' % (
+        [backoff(i) for i in range(1, 7)], CHUNK_BLOCKS, CHUNK_BLOCKS * BS // (1 << 20), ATTEMPTS, WAIT_SECS))
+    ok &= [backoff(i) for i in range(1, 7)] == [2, 5, 10, 20, 30, 30]
     raw = phone_bytes('dd if=%s bs=%d skip=1 count=3 2>/dev/null' % (UNIT, BS))
     log('selftest: the GPT read now: %s' % ('; '.join(check_gpt(raw)) or 'darwin as it was'))
     ok &= not check_gpt(raw)
@@ -378,6 +573,9 @@ def main():
     except Refused as e:
         log('REFUSED %s: %s' % (' '.join(a), e))
         sys.exit(2)
+    except KeyboardInterrupt:
+        log('interrupted: re-run the same command to resume -- chunks already written are skipped')
+        sys.exit(130)
 
 
 if __name__ == '__main__':

@@ -497,9 +497,9 @@ static bool park_wanted;
  * within GOV_TOUCH_MS of a finger (the opening and the gliding a touch sets going); frames that follow one another with no
  * finger, a film or an animated wallpaper, have GOV_FRAME_PCT for their floor, and their load for the rest.
  */
-#define GOV_FRAME_MS            40
+#define GOV_FRAME_MS            70
 #define GOV_TOUCH_MS            2000
-#define GOV_FRAME_PCT           60
+#define GOV_FRAME_PCT           85
 /* (boot-arg gov_hint_pct=N and sysctl kern.darwin.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
  * an A/B in one boot, the governor taking a change at its next look) */
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
@@ -674,6 +674,7 @@ gov_look(const uint32_t *busy)
 	const uint64_t touch = os_atomic_load(&gov_hint_at, relaxed), frames = os_atomic_load(&gov_frames_at, relaxed);
 	const uint64_t now = mach_absolute_time();
 	const bool drawing = frames != 0 && now - frames < gov_hint_span;
+	const bool presented = os_atomic_load(&gov_frame_at, relaxed) != 0;
 	const bool moving = touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
 
 	gov_hinted += moving;
@@ -698,7 +699,9 @@ gov_look(const uint32_t *busy)
 			want = g->top;
 		}
 		gov_floors(g);
-		if (moving) {
+		if (!presented) {
+			want = g->top;  /* no frame yet: boot is not idle, SpringBoard is still getting to its first swap */
+		} else if (moving) {
 			want = MAX(want, g->hint_row);
 		} else if (drawing) {
 			want = MAX(want, g->frame_row);
@@ -755,8 +758,8 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		return;
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
-	parked = parking;
-	if (parking) {
+	parked = parking && os_atomic_load(&gov_frame_at, relaxed) != 0;
+	if (parked) {
 		sched_perfcontrol_update_recommended_cores(big);
 		park_stat.parks++;
 		printf("cpufreq: small cores %#x parked while the big ones (%#x) have room (park_small=0: not)\n", all & ~big, big);
@@ -792,7 +795,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			parked = false;
 			calm = 0;
 			park_stat.unparked++;
-		} else if (!parked) {
+		} else if (!parked && os_atomic_load(&gov_frame_at, relaxed) != 0) {
 			calm = least < PARK_CALM ? calm + 1 : 0;
 			if (calm >= PARK_CALM_TIMES) {
 				sched_perfcontrol_update_recommended_cores(big);

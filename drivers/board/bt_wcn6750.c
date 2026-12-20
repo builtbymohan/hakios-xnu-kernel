@@ -1,21 +1,18 @@
 /*
- * Bluetooth: the WCN6750's Bluetooth as redwood has it wired -- a controller of its own on a UART of the SoC -- powered,
- * identified, given the phone's own firmware, and handed to Darwin's bluetoothd (board/bt_host.c carries the packets).
- *
- * The wiring, from the phone's Android device tree (bt_wcn6750, qupv3_se7_4uart):
- *   the UART        serial engine 7 of the first QUP (0x99c000), pins 28 CTS, 29 RFR, 30 TX, 31 RX (function 1,
- *                   "qup07"), its interrupt SPI 608
- *   the controller  BT_EN on pin 85 (qcom,bt-reset-gpio), its SW_CTRL on 86; the WLAN's enable (84) is the Wi-Fi
- *                   driver's (board/wifi.c) and not touched
- *   its supplies    by RPMh: vdd-io PM7325 L19 1.8 V; vdd-aon, -dig, -rfacmn, -rfa-0p8 PM7325 S7 0.824 V; vdd-rfa1
- *                   S1 1.872 V; vdd-rfa2 S8 1.256 V; vdd-ipa-2p2 PM8350C S1 2.2 V; vdd-asd PM8350C L11 2.8 V (qcom,bt-vdd-*-
- *                   config's lowest; S7, S1 and S8 are the Wi-Fi radio's too, at the same voltages in its node, and
- *                   L19 and L11 the FM radio's, ditto -- so they are switched on here and never off again)
- *   its firmware    the phone's /vendor/bt_firmware/image: msbtfw11.mbn (the patch) and msnv11.bin (its
- *                   configuration), in the small image's fw/ (firmware/redwood/fw/)
- * The clocks (Linux's gcc-sc7280.c): the serial engine's and its wrapper's AHB and core clocks by vote in the global
- * clock controller, the engine's own rate from its RCG -- or, where the firmware has left that RCG in dynamic frequency
- * mode, by choosing one of its preset rates in the engine (as board/goodix.c does for the touch screen's).
+ * Bluetooth: the WCN6750's Bluetooth -- a controller of its own on a UART of the SoC -- powered, identified, given the
+ * phone's own firmware, and handed to Darwin's bluetoothd (board/bt_host.c carries the packets). The wiring is the
+ * board's bt-wcn6750 { }: the UART's serial engine and wrapper, its clocks and votes in the global clock controller,
+ * its pins and interrupt, BT_EN and SW_CTRL, and the supplies by RPMh at the voltages the board names (the phone's
+ * qcom,bt-vdd-*-config's lowest; an "ldo*" supply is voted as an LDO, the rest as switchers; some are the Wi-Fi
+ * radio's too, at the same voltages in its node -- so they are switched on here and never off again). The WLAN's
+ * enable is the Wi-Fi driver's (board/wifi.c) and not touched. Its firmware is the phone's msbtfwNN.mbn (the patch)
+ * and msnvNN.bin (its configuration), NN from the controller's ROM, in the small image's fw/.
+ * The clocks: the serial engine's and its wrapper's AHB and core clocks by vote in the global clock controller, the
+ * engine's own rate from its RCG -- or, where the firmware has left that RCG in dynamic frequency mode, by choosing
+ * one of its preset rates in the engine (as board/goodix.c does for the touch screen's).
+ * Written for redwood (serial engine 7 of the first QUP, pins 28-31, BT_EN 85, SPI 608, msbtfw11/msnv11), where it
+ * ran; chenfeng lists it too (wrap1 SE2, pins 40-43, BT_EN 156, SPI 584), its wiring from its tree and
+ * gcc-cliffs.c, not yet seen working there -- bt=-1 first.
  *
  * What is sent, in Linux's order (drivers/bluetooth/hci_qca.c, btqca.c, for the WCN6750): the supplies, BT_EN low then
  * high, 50 ms each; the version (EDL_PATCH_GETVER) at 115200 baud; the patch configuration; the patch, an ELF file
@@ -30,8 +27,8 @@
  *
  * Registers: Linux's drivers/tty/serial/qcom_geni_serial.c, drivers/soc/qcom/qcom-geni-se.c and
  * drivers/pinctrl/qcom/pinctrl-msm.c. After board/bt_uart.c, which is written for a controller whose enable is a PMIC's
- * GPIO and takes its wiring from the board; this one has the WCN6750's as redwood has it (the board's feature
- * "bluetooth-wcn6750") and is what ran there.
+ * GPIO and an RF clock; this one is the WCN6750's, BT_EN a pin of the SoC and its firmware named by its ROM (the
+ * board's feature "bluetooth-wcn6750").
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -70,39 +67,22 @@ extern const uint8_t *darwin_image_file(const char *dir, const char *name, uint6
 
 /* ---- where things are ---------------------------------------------------------------------------------------- */
 
-/* Where the blocks are comes from the board's table: the serial engine and its wrapper from the board's
- * bt-wcn6750 { } (qupv3_se7_4uart at 0x99c000 and qupv3_0's wrapper at 0x9c0000 on redwood), the clock controller,
- * the pins and RPMh from the SoC's file. What is fixed here is how big each block is. */
+/* Where things are comes from the board's table: the wiring from the board's bt-wcn6750 { } (W, below), the clock
+ * controller, the pins and RPMh from the SoC's file. What is fixed here is how big each block is. */
 #define SE_SIZE                 0x4000UL
 #define QUP_SIZE                0x2000UL
 #define GCC_SIZE                0x1f0000UL
 #define TLMM_SIZE               0x100000UL
 #define CMD_DB_SIZE             0x20000UL
 #define RSC_SIZE                0x10000UL
-#define UART_INTID              (32 + 608)      /* dt: interrupts-extended <&intc GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH> */
+#define SUPPLIES_MOST           8
 
-#define PIN_CTS                 28
-#define PIN_RFR                 29
-#define PIN_TX                  30
-#define PIN_RX                  31
-#define PIN_FUNCTION_UART       1               /* "qup07" on gpio28..31 (pinctrl-sc7280.c) */
-#define PIN_BT_EN               85
-#define PIN_SW_CTRL             86
-
-/* the global clock controller (gcc-sc7280.c) */
-#define GCC_VOTE                0x52008         /* the application processor's branch votes */
-#define VOTE_QUP0_M_AHB         (1u << 6)
-#define VOTE_QUP0_S_AHB         (1u << 7)
-#define VOTE_QUP0_CORE          (1u << 8)
-#define VOTE_QUP0_CORE_2X       (1u << 9)
-#define VOTE_QUP0_SE7           (1u << 17)
-#define VOTES                   (VOTE_QUP0_M_AHB | VOTE_QUP0_S_AHB | VOTE_QUP0_CORE | VOTE_QUP0_CORE_2X | VOTE_QUP0_SE7)
-#define CBCR_M_AHB              0x17004         /* bit 31: the clock is off */
-#define CBCR_S_AHB              0x17008
-#define CBCR_CORE               0x23000
-#define CBCR_CORE_2X            0x23008
-#define CBCR_SE7                0x1785c
-#define RCG_SE7                 0x17860         /* its command register; then cfg, m, n, d */
+/* the board's bt-wcn6750 { }: clocks[] are GCC halt offsets (m_ahb, s_ahb, the engine's; bit 31: the clock is
+ * off), clock_source the engine clock's RCG command register (then cfg, m, n, d), votes[] the vote register's
+ * bits for core 2x, core, m_ahb, s_ahb and the engine, uart_pins[] CTS, RTS, TX, RX */
+static const struct darwin_board *board_row;
+#define W                       (&board_row->bt_wcn6750)
+#define UART_INTID              (32u + W->interrupt)    /* the UART's GIC SPI, level high */
 #define RCG_CMD                 0x00            /* bit 0: take the new configuration */
 #define RCG_CFG                 0x04            /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
 #define RCG_M                   0x08
@@ -198,21 +178,6 @@ extern const uint8_t *darwin_image_file(const char *dir, const char *name, uint6
 #define VRM_MODE                8
 #define VRM_MODE_LDO_HPM        7
 
-static const struct supply {
-	const char *name;               /* in the command database */
-	uint32_t millivolts;
-	bool ldo;
-	const char *what;
-} supplies[] = {
-	{ "ldob19", 1800, true, "vdd-io (PM7325 L19)" },
-	{ "smpb7", 824, false, "vdd-aon, -dig, -rfacmn, -rfa-0p8 (PM7325 S7)" },
-	{ "smpb1", 1872, false, "vdd-rfa1 (PM7325 S1)" },
-	{ "smpb8", 1256, false, "vdd-rfa2 (PM7325 S8)" },
-	{ "smpc1", 2200, false, "vdd-ipa-2p2 (PM8350C S1)" },
-	{ "ldoc11", 2800, true, "vdd-asd (PM8350C L11)" },
-};
-#define SUPPLIES                (sizeof(supplies) / sizeof(supplies[0]))
-
 static vm_offset_t se, qup, gcc, tlmm, cmd_db, rsc;
 static int level;                       /* bt= */
 
@@ -237,7 +202,7 @@ static bool dfs;
 
 #define SE(r)                   (se + (r))
 #define GCC(r)                  (gcc + (r))
-#define RCG(r)                  (gcc + RCG_SE7 + (r))
+#define RCG(r)                  (gcc + W->clock_source + (r))
 
 /* time.h's sleep_ms(), but on the way back to the loader a wait that does not sleep (as fts_sleep_ms()) */
 static char sleep_event;
@@ -278,7 +243,8 @@ gpio_get(unsigned pin)
 	return rd(GPIO_IO(pin)) & 1;
 }
 
-static const unsigned pins[6] = { PIN_CTS, PIN_RFR, PIN_TX, PIN_RX, PIN_BT_EN, PIN_SW_CTRL };
+/* the six pins looked at and put back: CTS, RTS, TX, RX, BT_EN, SW_CTRL */
+static unsigned pins[6];
 
 /* ---- the supplies (RPMh) ------------------------------------------------------------------------------------ */
 
@@ -383,15 +349,15 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 
 /* Every supply found in the command database, and a regulator ("VRM", 4 in bits 19:16) */
 static bool
-supplies_known(uint32_t addresses[SUPPLIES])
+supplies_known(uint32_t addresses[SUPPLIES_MOST])
 {
 	bool all = true;
 
-	for (unsigned i = 0; i < SUPPLIES; i++) {
-		addresses[i] = rpmh_address(supplies[i].name);
-		say("bt: supply %s, %s: RPMh %#x\n", supplies[i].name, supplies[i].what, addresses[i]);
+	for (unsigned i = 0; i < W->supply_count; i++) {
+		addresses[i] = rpmh_address(W->supplies[i]);
+		say("bt: supply %s at %u mV: RPMh %#x\n", W->supplies[i], W->supply_mv[i], addresses[i]);
 		if (addresses[i] == 0 || (addresses[i] >> 16 & 0xf) != 4) {
-			say("bt: %s is no regulator RPMh knows\n", supplies[i].name);
+			say("bt: %s is no regulator RPMh knows\n", W->supplies[i]);
 			all = false;
 		}
 	}
@@ -399,18 +365,19 @@ supplies_known(uint32_t addresses[SUPPLIES])
 }
 
 static bool
-supplies_on(const uint32_t addresses[SUPPLIES])
+supplies_on(const uint32_t addresses[SUPPLIES_MOST])
 {
-	for (unsigned i = 0; i < SUPPLIES; i++) {
+	for (unsigned i = 0; i < W->supply_count; i++) {
 		uint32_t address[3] = { addresses[i] + VRM_VOLTAGE, addresses[i] + VRM_ENABLE, addresses[i] + VRM_MODE };
-		uint32_t data[3] = { supplies[i].millivolts, 1, VRM_MODE_LDO_HPM };
+		uint32_t data[3] = { W->supply_mv[i], 1, VRM_MODE_LDO_HPM };
+		bool ldo = strncmp(W->supplies[i], "ldo", 3) == 0;     /* the command database's naming: ldo*, smp* */
 
-		if (!rpmh_write(address, data, supplies[i].ldo ? 3 : 2)) {
-			say("bt: supply %s not switched on\n", supplies[i].name);
+		if (!rpmh_write(address, data, ldo ? 3 : 2)) {
+			say("bt: supply %s not switched on\n", W->supplies[i]);
 			return false;
 		}
 	}
-	say("bt: supplies on (%u)\n", (unsigned)SUPPLIES);
+	say("bt: supplies on (%u)\n", W->supply_count);
 	return true;
 }
 
@@ -471,9 +438,14 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
 static void
 clocks_say(bool all)
 {
-	say("bt: GCC votes %#x (ours %#x); M AHB %#x, S AHB %#x, core %#x, core 2x %#x, SE7 %#x; RCG cmd %#x cfg %#x m %#x n %#x, "
-	    "DFSR %#x\n", rd(GCC(GCC_VOTE)), VOTES, rd(GCC(CBCR_M_AHB)), rd(GCC(CBCR_S_AHB)), rd(GCC(CBCR_CORE)), rd(GCC(CBCR_CORE_2X)),
-	    rd(GCC(CBCR_SE7)), rd(RCG(RCG_CMD)), rd(RCG(RCG_CFG)), rd(RCG(RCG_M)), rd(RCG(RCG_N)), rd(RCG(RCG_DFSR)));
+	uint32_t votes = 0;
+
+	for (unsigned i = 0; i < 5; i++) {
+		votes |= 1u << W->votes[i];
+	}
+	say("bt: GCC votes %#x (ours %#x); M AHB %#x, S AHB %#x, the engine %#x; RCG cmd %#x cfg %#x m %#x n %#x, DFSR %#x\n",
+	    rd(GCC(W->vote_register)), votes, rd(GCC(W->clocks[0])), rd(GCC(W->clocks[1])), rd(GCC(W->clocks[2])),
+	    rd(RCG(RCG_CMD)), rd(RCG(RCG_CFG)), rd(RCG(RCG_M)), rd(RCG(RCG_N)), rd(RCG(RCG_DFSR)));
 	if (all && (rd(RCG(RCG_DFSR)) & 1)) {
 		for (uint32_t l = 0; l < 8; l++) {
 			say("bt: preset rate %u: %u Hz (cfg %#x m %#x n %#x)\n", l, rcg_rate(rd(RCG(RCG_PERF_CFG(l))), rd(RCG(RCG_PERF_M(l))),
@@ -557,9 +529,14 @@ clocks_on(void)
 {
 	uint32_t want = baud * sampling;
 
+	uint32_t votes = 0;
+
+	for (unsigned i = 0; i < 5; i++) {
+		votes |= 1u << W->votes[i];
+	}
 	gcc_cc.base = gcc;
-	(void)darwin_cc_votes_on(&gcc_votes, &gcc_cc, GCC_VOTE, VOTES, "qup0");
-	if (!branch_on(GCC(CBCR_M_AHB), 1000) || !branch_on(GCC(CBCR_S_AHB), 1000)) {
+	(void)darwin_cc_votes_on(&gcc_votes, &gcc_cc, W->vote_register, votes, "qup");
+	if (!branch_on(GCC(W->clocks[0]), 1000) || !branch_on(GCC(W->clocks[1]), 1000)) {
 		say("bt: the wrapper's AHB clocks stay off\n");
 		clocks_say(false);
 		return false;
@@ -579,7 +556,7 @@ clocks_on(void)
 			return false;
 		}
 	}
-	if (!branch_on(GCC(CBCR_SE7), 1000)) {
+	if (!branch_on(GCC(W->clocks[2]), 1000)) {
 		say("bt: the engine's clock stays off\n");
 		clocks_say(false);
 		return false;
@@ -599,11 +576,11 @@ engine_ready(void)
 
 	say("bt: GENI_FW_REVISION_RO %#x (protocol %u), the wrapper's version %#x\n", revision, (revision >> 8) & 0xff, rd(qup + QUP_HW_VER));
 	if (((revision >> 8) & 0xff) != 2) {
-		say("bt: serial engine 7 runs no UART (protocol 2): left alone\n");
+		say("bt: the serial engine runs no UART (protocol 2): left alone\n");
 		return false;
 	}
 	if ((rd(SE(SE_GENI_STATUS)) & 0x1001) || (rd(SE(GENI_IF_DISABLE_RO)) & 1)) {
-		say("bt: serial engine 7 is busy or its FIFO interface is off: left alone\n");
+		say("bt: the serial engine is busy or its FIFO interface is off: left alone\n");
 		return false;
 	}
 	return true;
@@ -619,10 +596,10 @@ uart_init(bool flow)
 		say("bt: unexpected FIFOs %#x %#x\n", rd(SE(SE_HW_PARAM_0)), rd(SE(SE_HW_PARAM_1)));
 		return false;
 	}
-	gpio_configure(PIN_CTS, PIN_FUNCTION_UART, PULL_NONE, 2, false);         /* dt: qupv3_se7_ctsrx, _rts, _tx */
-	gpio_configure(PIN_RFR, PIN_FUNCTION_UART, PULL_DOWN, 2, false);
-	gpio_configure(PIN_TX, PIN_FUNCTION_UART, PULL_UP, 2, false);
-	gpio_configure(PIN_RX, PIN_FUNCTION_UART, PULL_NONE, 2, false);
+	gpio_configure(W->uart_pins[0], W->uart_function, PULL_NONE, 2, false);  /* CTS, RTS, TX, RX, as the tree has them */
+	gpio_configure(W->uart_pins[1], W->uart_function, PULL_DOWN, 2, false);
+	gpio_configure(W->uart_pins[2], W->uart_function, PULL_UP, 2, false);
+	gpio_configure(W->uart_pins[3], W->uart_function, PULL_NONE, 2, false);
 	pins_changed = true;
 	uart_changed = true;
 	saved_clk_sel = rd(SE(SE_GENI_CLK_SEL));
@@ -674,7 +651,8 @@ uart_say(const char *when)
 {
 	say("bt: %s: M_IRQ %#x S_IRQ %#x TX FIFO %#x RX FIFO %#x status %#x; lines CTS %u RFR %u TX %u RX %u; SW_CTRL %u\n", when,
 	    rd(SE(SE_GENI_M_IRQ_STATUS)), rd(SE(SE_GENI_S_IRQ_STATUS)), rd(SE(SE_GENI_TX_FIFO_STATUS)), rd(SE(SE_GENI_RX_FIFO_STATUS)),
-	    rd(SE(SE_GENI_STATUS)), gpio_get(PIN_CTS), gpio_get(PIN_RFR), gpio_get(PIN_TX), gpio_get(PIN_RX), gpio_get(PIN_SW_CTRL));
+	    rd(SE(SE_GENI_STATUS)), gpio_get(W->uart_pins[0]), gpio_get(W->uart_pins[1]), gpio_get(W->uart_pins[2]),
+	    gpio_get(W->uart_pins[3]), gpio_get(W->sw_ctrl));
 }
 
 /* A transmit that went wrong part way: the command cancelled (aborted if it will not be), the engine at rest after */
@@ -712,7 +690,7 @@ transmit(const uint8_t *bytes, unsigned length)
 		}
 		for (unsigned tries = 0; (rd(SE(SE_GENI_TX_FIFO_STATUS)) & 0xfffffff) >= depth; tries++) {
 			if (tries >= 2000) {
-				say("bt: the TX FIFO stays full (CTS %u)\n", gpio_get(PIN_CTS));
+				say("bt: the TX FIFO stays full (CTS %u)\n", gpio_get(W->uart_pins[0]));
 				return transmit_failed();
 			}
 			sleep_us(100);
@@ -733,7 +711,7 @@ transmit(const uint8_t *bytes, unsigned length)
 		}
 		sleep_us(100);
 	}
-	say("bt: TX not done (CTS %u)\n", gpio_get(PIN_CTS));
+	say("bt: TX not done (CTS %u)\n", gpio_get(W->uart_pins[0]));
 	return transmit_failed();
 }
 
@@ -1179,8 +1157,7 @@ firmware(const struct bt_qca_version *v)
 		data = darwin_image_file("fw", patch_name, &size, NULL);
 	}
 	if (data == NULL) {
-		say("bt: no fw/msbtfw%02x.mbn or .tlv in the small image: the phone's /vendor/bt_firmware/image/ into "
-		    "firmware/redwood/fw/\n", digits);
+		say("bt: no fw/msbtfw%02x.mbn or .tlv in the small image: the phone's bluetooth firmware into fw/\n", digits);
 		return false;
 	}
 	n = bt_qca_command(command_bytes, sizeof(command_bytes), BT_QCA_OPCODE, config, sizeof(config));
@@ -1340,7 +1317,7 @@ power_down(void)
 		irq_attached = false;
 	}
 	if (en_changed) {
-		gpio_set(PIN_BT_EN, false);
+		gpio_set(W->enable, false);
 		say("bt: BT_EN low\n");
 	}
 	if (uart_changed) {
@@ -1373,7 +1350,7 @@ power_down(void)
 
 /* What is there, nothing written */
 static bool
-look(uint32_t addresses[SUPPLIES])
+look(uint32_t addresses[SUPPLIES_MOST])
 {
 	for (unsigned i = 0; i < 6; i++) {
 		uint32_t cfg = rd(GPIO_CFG(pins[i]));
@@ -1384,11 +1361,11 @@ look(uint32_t addresses[SUPPLIES])
 		    gpio_get(pins[i]));
 	}
 	clocks_say(true);
-	if (branch_on(GCC(CBCR_SE7), 1) && branch_on(GCC(CBCR_S_AHB), 1) && branch_on(GCC(CBCR_M_AHB), 1)) {
-		say("bt: serial engine 7 is clocked: GENI_FW_REVISION_RO %#x, status %#x\n", rd(SE(GENI_FW_REVISION_RO)),
+	if (branch_on(GCC(W->clocks[2]), 1) && branch_on(GCC(W->clocks[1]), 1) && branch_on(GCC(W->clocks[0]), 1)) {
+		say("bt: the serial engine is clocked: GENI_FW_REVISION_RO %#x, status %#x\n", rd(SE(GENI_FW_REVISION_RO)),
 		    rd(SE(SE_GENI_STATUS)));
 	} else {
-		say("bt: serial engine 7's clocks are off: its registers are read once they are on\n");
+		say("bt: the serial engine's clocks are off: its registers are read once they are on\n");
 	}
 	return supplies_known(addresses);
 }
@@ -1396,7 +1373,7 @@ look(uint32_t addresses[SUPPLIES])
 static void
 bt_thread(__unused void *argument, __unused wait_result_t result)
 {
-	uint32_t addresses[SUPPLIES];
+	uint32_t addresses[SUPPLIES_MOST];
 	struct bt_qca_version v = { 0 };
 	static const uint8_t getver[] = { 1, 0x00, 0xfc, 1, BT_QCA_VERSION_REQUEST };
 	int fw = 1;
@@ -1404,16 +1381,15 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
 	PE_parse_boot_argn("bt_nvm", &nvm_mode, sizeof(nvm_mode));
-	{
-		const struct darwin_board *board = darwin_board();
-
-		se = ml_io_map(board->bt_wcn6750.serial_engine, SE_SIZE);
-		qup = ml_io_map(board->bt_wcn6750.wrapper, QUP_SIZE);
-		gcc = ml_io_map(board->clocks.gcc, GCC_SIZE);
-		tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
-		cmd_db = ml_io_map_wcomb(board->rpmh.cmd_db, CMD_DB_SIZE);
-		rsc = ml_io_map(board->rpmh.rsc, RSC_SIZE);
-	}
+	board_row = darwin_board();
+	pins[0] = W->uart_pins[0], pins[1] = W->uart_pins[1], pins[2] = W->uart_pins[2], pins[3] = W->uart_pins[3];
+	pins[4] = W->enable, pins[5] = W->sw_ctrl;
+	se = ml_io_map(W->serial_engine, SE_SIZE);
+	qup = ml_io_map(W->wrapper, QUP_SIZE);
+	gcc = ml_io_map(board_row->clocks.gcc, GCC_SIZE);
+	tlmm = ml_io_map(board_row->pins.tlmm, TLMM_SIZE);
+	cmd_db = ml_io_map_wcomb(board_row->rpmh.cmd_db, CMD_DB_SIZE);
+	rsc = ml_io_map(board_row->rpmh.rsc, RSC_SIZE);
 	if (!se || !qup || !gcc || !tlmm || !cmd_db || !rsc) {
 		say("bt: a block could not be mapped\n");
 		goto done;
@@ -1422,11 +1398,11 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 		goto done;
 	}
 	/* the controller held in reset while the UART is set up and tried on its own */
-	gpio_set(PIN_BT_EN, false);
-	gpio_configure(PIN_BT_EN, 0, PULL_DOWN, 2, true);       /* dt: bt_en_sleep, output low, pulled down */
+	gpio_set(W->enable, false);
+	gpio_configure(W->enable, 0, PULL_DOWN, 2, true);       /* dt: bt_en_sleep, output low, pulled down */
 	/* (SW_CTRL is the controller's to drive and left as the firmware has it: an input pulled down, as Android's
-	 * pinctrl and Linux's sc7280 boards have it. Without the pull it floats while the controller is in reset.) */
-	gpio_configure(PIN_SW_CTRL, 0, PULL_DOWN, 2, false);
+	 * pinctrl has it. Without the pull it floats while the controller is in reset.) */
+	gpio_configure(W->sw_ctrl, 0, PULL_DOWN, 2, false);
 	en_changed = true;
 	if (!supplies_on(addresses)) {
 		goto failed;
@@ -1439,9 +1415,9 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 	uart_loopback();
 	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each */
 	bt_sleep_ms(50);
-	gpio_set(PIN_BT_EN, true);
+	gpio_set(W->enable, true);
 	bt_sleep_ms(50);
-	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(PIN_SW_CTRL));
+	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(W->sw_ctrl));
 	uart_say("powered");
 	/* what the lines did while the controller came up (a break, a stray byte) out of the FIFO (Linux reopens the port) */
 	uart_restart_rx();
@@ -1533,6 +1509,17 @@ darwin_bt_wcn6750_init(void)
 		say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\", and this is not one\n");
 		level = 0;
 		return;
+	}
+	{
+		const struct darwin_board *board = darwin_board();
+
+		if (board == NULL || board->bt_wcn6750.serial_engine == 0 || board->bt_wcn6750.supply_count == 0 ||
+		    board->bt_wcn6750.supply_count > SUPPLIES_MOST || board->clocks.gcc == 0 || board->pins.tlmm == 0 ||
+		    board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0) {
+			say("bt: incomplete bt-wcn6750 { }, clocks { }, pins { } or rpmh { }: nothing touched\n");
+			level = 0;
+			return;
+		}
 	}
 	bt_state = 1;
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {

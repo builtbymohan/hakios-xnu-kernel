@@ -137,7 +137,7 @@ never opens a channel (`bt_host_test.c`).
 - /dev/btwake and its fellows do nothing: bluetoothd opens and writes to them, and nothing is behind them. What it
   writes is said in the log (`bt: bluetoothd wrote N bytes to /dev/btreset, the first ..`), the first forty times.
 
-## The WCN6750 as redwood has it (`bt_wcn6750.c`)
+## The WCN6750 (`bt_wcn6750.c`, wiring from `bt-wcn6750 { }`)
 
 redwood's Bluetooth is the WCN6750's: a controller of its own on a UART of the SoC (the Wi-Fi half of the same chip
 runs on the SoC's Wi-Fi DSP, `board/wifi.c`). The kernel powers it, gives it the phone's own firmware and hands it to

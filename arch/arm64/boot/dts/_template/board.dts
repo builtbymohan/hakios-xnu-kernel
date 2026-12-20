@@ -24,7 +24,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -325,11 +325,23 @@
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
 	// };
 
-	// A WCN6750's Bluetooth wired as redwood has it (feature "bluetooth-wcn6750", drivers/board/bt_wcn6750.c): the
-	// pins, clock votes and supplies are that phone's, so only a phone wired the same way lists it; the clock
-	// controller, the pins and RPMh are the SoC file's. bt=2 hands the controller to Darwin.
+	// A WCN6750's Bluetooth (feature "bluetooth-wcn6750", drivers/board/bt_wcn6750.c): a controller of its own
+	// on a UART of the SoC, BT_EN a pin of the SoC; the clock controller, the pins and RPMh are the SoC file's.
+	// Its firmware is the phone's msbtfwNN.mbn/msnvNN.bin (NN from the controller's ROM at bt=1) in the small
+	// image's fw/. bt=-1 looks, bt=1 identifies, bt=2 hands the controller to Darwin. The values are redwood's.
 	// bt-wcn6750 {
 		// serial-engine = <0x0099c000>; // the UART's serial engine (qupv3_se7_4uart, qcom,qup_uart@99c000)
 		// wrapper = <0x009c0000>;       // that engine's QUP wrapper (qupv3_0, qcom,wrapper-core)
+		// clocks = <0x17004 0x17008 0x1785c>; // GCC halt offsets: m_ahb, s_ahb, the engine's
+		// clock-source = <0x17860>;     // the engine clock's RCG command register
+		// vote-register = <0x52008>;    // GCC application processor votes
+		// votes = <9 8 6 7 17>;         // core_2x, core, m_ahb, s_ahb, the engine: bit numbers
+		// uart-pins = <28 29 30 31>;    // TLMM CTS, RTS, TX, RX, in that order
+		// uart-function = <1>;          // their TLMM alternate function
+		// enable = <85>;                // BT_EN, a TLMM pin (qcom,bt-reset-gpio)
+		// sw-ctrl = <86>;               // SW_CTRL, a TLMM input the controller drives
+		// interrupt = <608>;            // the UART's GIC SPI
+		// supplies = "ldob19", "smpb7", "smpb1", "smpb8", "smpc1", "ldoc11"; // RPMh names, power order
+		// supply-mv = <1800 824 1872 1256 2200 2800>; // millivolts, same order (an "ldo*" is voted as an LDO)
 	// };
 };

@@ -65,9 +65,10 @@ enum {
 	                                         * board lists one of the two */
 	DARWIN_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
-	DARWIN_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
-	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	DARWIN_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on a UART of the SoC, BT_EN a pin of the SoC,
+	                                         * wired as bt-wcn6750 { } says (board/bt_wcn6750.c, board/bt_host.c) */
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (board/synaptics.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -306,10 +307,19 @@ struct darwin_board {
 		const char *firmware, *rampatch, *nvm;
 	} bluetooth;
 
-	/* a WCN6750's Bluetooth wired as redwood's (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial
-	 * engine and that engine's QUP wrapper */
+	/* a WCN6750's Bluetooth (board: bt-wcn6750 { }, feature "bluetooth-wcn6750"): its UART's serial engine and
+	 * that engine's QUP wrapper, the engine's clocks in the clock controller, its pins (BT_EN among them) and
+	 * its supplies by RPMh. The firmware is the phone's, named by the controller's ROM (msbtfwNN/msnvNN). */
 	struct {
 		uint32_t serial_engine, wrapper;
+		uint32_t clocks[3], clock_source, vote_register;       /* GCC halt offsets: m_ahb, s_ahb, the engine's;
+		                                                         * its RCG's command register; the vote register */
+		uint8_t votes[5];                                       /* vote bits: core 2x, core, m_ahb, s_ahb, the engine */
+		uint8_t uart_pins[4], uart_function, enable, sw_ctrl;   /* CTS, RTS, TX, RX and their function; BT_EN; SW_CTRL */
+		uint16_t interrupt;                                     /* the UART's GIC SPI */
+		uint8_t supply_count;
+		const char *supplies[8];                                /* RPMh names, in power order; an "ldo*" is an LDO */
+		uint16_t supply_mv[8];
 	} bt_wcn6750;
 
 	/* the speaker's two amplifiers (board: speaker { }): the I2C bus they share and what tells them apart */
@@ -359,6 +369,9 @@ struct darwin_board {
 		uint32_t dsp_memory, dsp_memory_size;   /* the Wi-Fi DSP's reserved memory, for a radio on the SoC's own DSP */
 		int16_t pin[3];                 /* the radio's enable, Bluetooth's reset and its sw-ctrl; -1: not said */
 		char supply[3][8];              /* RPMh's names of the radio's vdd-cx-mx, 1.8 V and 1.3 V; "": not said */
+		uint32_t radio_addresses, msi_register; /* iommu pool base / msi_addr reg; 0: driver's first-phone defaults */
+		uint16_t sleep_clock;           /* PMIC GPIO feeding the radio's LF sleep clock (alt_sleep_clk, func1):
+		                                   SPMI slave << 8 | peripheral; 0: none said (boot chain leaves it) */
 		const char *board_data, *regdb; /* the radio's board data and regulatory database, in fw-wifi/ */
 	} wifi;
 
