@@ -286,8 +286,7 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
 	const char *problem = darwin_rpmh_send_shared(rsc, darwin_board()->rpmh.tcs_offset, address, data, count, false);
 	if (problem != NULL) {
-		say("bt: RPMh: %s
-", problem);
+		say("bt: RPMh: %s\n", problem);
 	}
 	return problem == NULL;
 }
