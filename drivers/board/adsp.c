@@ -532,6 +532,10 @@ mailbox_open(void)
 		our_box = box;
 		return true;
 	}
+	put(&aoss, "our channel down first", QMP_OUR_CHANNEL, QMP_DOWN);
+	put(&aoss, "our link down first", QMP_OUR_LINK, QMP_DOWN);
+	ring_aop();
+	delay_for_interval(100, NSEC_PER_MSEC);
 	put(&aoss, "their link, seen by us", QMP_THEIR_LINK_ACK, rd(aoss.base + QMP_THEIR_LINK));
 	put(&aoss, "our link", QMP_OUR_LINK, QMP_UP);
 	ring_aop();
