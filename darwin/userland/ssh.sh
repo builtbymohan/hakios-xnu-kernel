@@ -34,7 +34,8 @@ fetch() { # fetch URL SHA256 FILE
 		curl -sfL --max-time 300 -o "$W/$3.part" "$1" || { echo "ssh.sh: could not download $1" >&2; exit 1; }
 		mv "$W/$3.part" "$W/$3"
 	fi
-	echo "$2  $W/$3" | sha256sum -c --quiet - || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
+	if command -v sha256sum > /dev/null; then echo "$2  $W/$3" | sha256sum -c --quiet -
+	else echo "$2  $W/$3" | shasum -a 256 -c - > /dev/null; fi || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
 }
 fetch "$DROPBEAR_URL" "$DROPBEAR_SHA256" "$DROPBEAR.tar.bz2"
 fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH.tgz"
@@ -42,6 +43,15 @@ fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH.tgz"
 # the cross compiler as configure wants it: one command, the flags with it
 # (the libraries' compiler and linker, env.sh: arm64e through ld64, or arm64 named arm64e by pac_strip)
 CROSS=$DYN
+JOBS=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)
+# (libtomcrypt is an archive ld64 reads: llvm-ar --format=darwin on Linux, Xcode's ar/ranlib on macOS)
+if [ "$(uname -s)" = Darwin ]; then
+	PHONE_AR=$(/usr/bin/xcrun --sdk iphoneos --find ar)
+	PHONE_RANLIB=$(/usr/bin/xcrun --sdk iphoneos --find ranlib)
+else
+	PHONE_AR="llvm-ar --format=darwin"
+	PHONE_RANLIB=llvm-ranlib
+fi
 
 # ---- dropbear: the server and scp for the phone, dropbearconvert for this machine ----------------------
 rm -rf "$W/dropbear"
@@ -66,14 +76,19 @@ EOF
 	cd "$W/dropbear"
 	# (the Makefile takes localoptions.h from the directory it builds in)
 	mkdir -p host phone
+	# (host too: macOS has no setresgid either, and dropbearconvert's libtomcrypt includes options.h;
+	#  the phone paths in it are inert for the converter)
+	cp localoptions.h host/
 	cp localoptions.h phone/
-	(cd host && ../configure --disable-zlib --disable-pam --disable-syslog > ../host.log 2>&1 &&
-		make -s PROGRAMS=dropbearconvert -j"$(nproc)" >> ../host.log 2>&1) || { tail -20 host.log >&2; exit 1; }
-	# (libtomcrypt is an archive: llvm-ar in Darwin's format, with a symbol table ld64 reads -- GNU ar's it does not)
-	(cd phone && CC="$CROSS" CFLAGS=-O2 AR="llvm-ar --format=darwin" RANLIB="llvm-ranlib" ../configure --host=aarch64-apple-darwin --enable-bundled-libtom --disable-zlib \
+	(cd host && CPPFLAGS="-DLOCALOPTIONS_H_EXISTS -I$PWD/host" ../configure --disable-zlib --disable-pam --disable-syslog > ../host.log 2>&1 &&
+		make -s PROGRAMS=dropbearconvert -j"$JOBS" >> ../host.log 2>&1) || { tail -20 host.log >&2; exit 1; }
+	# (CPPFLAGS absolute: libtomcrypt's sub-make runs in phone/libtomcrypt, where -I. no longer finds
+	#  phone/localoptions.h, so options.h fell back to DROPBEAR_SVR_DROP_PRIVS=1 and sysoptions.h
+	#  refused the build for want of setresgid, which Darwin has not got)
+	(cd phone && CC="$CROSS" CFLAGS=-O2 CPPFLAGS="-DLOCALOPTIONS_H_EXISTS -I$PWD/phone" AR="$PHONE_AR" RANLIB="$PHONE_RANLIB" ../configure --host=aarch64-apple-darwin --enable-bundled-libtom --disable-zlib \
 		--disable-pam --disable-harden --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
 		--disable-loginfunc --disable-pututline --disable-pututxline > ../phone.log 2>&1 &&
-		make -s PROGRAMS="dropbear scp" -j"$(nproc)" >> ../phone.log 2>&1) || { tail -20 phone.log >&2; exit 1; }
+		make -s PROGRAMS="dropbear scp" -j"$JOBS" >> ../phone.log 2>&1) || { tail -20 phone.log >&2; exit 1; }
 )
 for p in dropbear scp; do
 	pac_strip "$W/dropbear/phone/$p" "$OBJ/$p"
@@ -97,5 +112,5 @@ else
 	echo "  ssh: no $KEYS/authorized_keys and ssh_host_ed25519_key: the server is built, and nobody can log in" >&2
 fi
 for p in dropbear scp sh; do
-	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(stat -c %s "$OBJ/$p") bytes"
+	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(stat -c %s "$OBJ/$p" 2>/dev/null || stat -f %z "$OBJ/$p") bytes"
 done

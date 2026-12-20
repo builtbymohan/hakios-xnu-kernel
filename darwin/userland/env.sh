@@ -33,6 +33,12 @@ named = os.environ.get("DARWIN_BOARD")
 found = [n for n, b in boards.usable(None, "env.sh")[1].items() if "uefi" in b]
 print(named or (found[0] if len(found) == 1 else ""))')
 fi
+# macOS: Xcode's iPhoneOS SDK and ld64, as kernel/build.sh (TOOLCHAIN=apple) -- theos' linux toolchain
+# and SDK are not there, and pointing at them made configure probes fail (no setresgid and friends)
+if [ "$(uname -s)" = Darwin ]; then
+	DARWIN_SDK=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)}
+	DARWIN_LD=${DARWIN_LD:-$(/usr/bin/xcrun --sdk iphoneos --find ld 2>/dev/null)}
+fi
 SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: another place of it, as kernel/build.sh takes)
 # our own arm64e code: built against the 16.5 SDK (theos), run on iOS 26/27 after pacstrip has taken its
 # pointer authentication out
