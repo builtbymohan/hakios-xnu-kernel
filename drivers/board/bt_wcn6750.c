@@ -541,10 +541,13 @@ uart_init(bool flow)
 		say("bt: unexpected FIFOs %#x %#x\n", rd(SE(SE_HW_PARAM_0)), rd(SE(SE_HW_PARAM_1)));
 		return false;
 	}
-	gpio_configure(W->uart_pins[0], W->uart_function, PULL_NONE, 2, false);  /* CTS, RTS, TX, RX, as the tree has them */
-	gpio_configure(W->uart_pins[1], W->uart_function, PULL_DOWN, 2, false);
-	gpio_configure(W->uart_pins[2], W->uart_function, PULL_UP, 2, false);
-	gpio_configure(W->uart_pins[3], W->uart_function, PULL_NONE, 2, false);
+	uint32_t func = W->uart_function;
+	(void)PE_parse_boot_argn("bt_func", &func, sizeof(func));
+	say("bt: uart pins function %u\n", func);
+	gpio_configure(W->uart_pins[0], func, PULL_NONE, 2, false);  /* CTS, RTS, TX, RX, as the tree has them */
+	gpio_configure(W->uart_pins[1], func, PULL_DOWN, 2, false);
+	gpio_configure(W->uart_pins[2], func, PULL_UP, 2, false);
+	gpio_configure(W->uart_pins[3], func, PULL_NONE, 2, false);
 	pins_changed = true;
 	uart_changed = true;
 	saved_clk_sel = rd(SE(SE_GENI_CLK_SEL));
