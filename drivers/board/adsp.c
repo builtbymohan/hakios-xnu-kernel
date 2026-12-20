@@ -587,7 +587,7 @@ mailbox_send(const char *text)
 	wr(aoss.base + our_box, QMP_MESSAGE);
 	(void)rd(aoss.base + our_box);
 	ring_aop();
-	if (!mailbox_wait(our_box, 0, 1000)) {
+	if (!mailbox_wait(our_box, 0, 5000)) {
 		printf("adsp: %u: THE ALWAYS-ON PROCESSOR DOES NOT TAKE THE MESSAGE within a second; it is taken back\n", step);
 		wr(aoss.base + our_box, 0);
 		goto out;
