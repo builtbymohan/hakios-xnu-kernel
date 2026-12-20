@@ -563,7 +563,8 @@ mailbox_open(void)
 		ring_aop();
 		return false;
 	}
-	printf("adsp: %u: THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN\n", step);
+	printf("adsp: %u: THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN (our channel %#x ack %#x)\n", step,
+	    rd(aoss.base + QMP_OUR_CHANNEL), rd(aoss.base + QMP_OUR_CHANNEL_ACK));
 	our_box = box;
 	return true;
 }
