@@ -1453,6 +1453,45 @@ step_our_item(void)
 
 /* ---- step 7: the DSP, started ---------------------------------------------------------------------- */
 
+
+/* SM8550/cliffs: adsp_dtb co-firmware (PAS 0x24) into q6_adsp_dtb_region, authenticated before main. */
+static bool
+dtb_load(void)
+{
+	uint64_t size = 0, answer = ~0ull;
+	bool owned = false;
+	const uint8_t *mdt = image_file("adsp_dtb.mdt", &size, &owned);
+	vm_offset_t page;
+	int32_t result;
+	if (mdt == NULL) return true;
+	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return false;
+	memcpy((void *)page, mdt, size < PAGE_SIZE ? size : PAGE_SIZE);
+	darwin_cache_flush(page, page + PAGE_SIZE); darwin_barrier();
+	result = scm("to take the adsp dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, 0x24, kvtophys(page), 0, &answer);
+	kmem_free(kernel_map, page, PAGE_SIZE);
+	printf("adsp: %u: dtb init result %d answer %#llx\n", step, result, answer);
+	if (result != 0 || answer != 0) return false;
+	result = scm("where the adsp dtb will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, 0x24, 0xa1900000, 0x80000, &answer);
+	printf("adsp: %u: dtb mem_setup result %d answer %#llx\n", step, result, answer);
+	if (result != 0 || answer != 0) return false;
+	/* segment 1 (adsp_dtb.b01) at dtb region base */
+	{
+		uint64_t bsize = 0; bool bowned = false;
+		const uint8_t *b01 = image_file("adsp_dtb.b01", &bsize, &bowned);
+		volatile uint8_t *dst;
+		if (b01 == NULL || bsize > 0x80000) return false;
+		dst = (volatile uint8_t *)ml_io_map_unmappable(0xa1900000, 0x80000, VM_WIMG_WCOMB);
+		if (dst == NULL) return false;
+		for (uint64_t i = 0; i < bsize; i++) dst[i] = b01[i];
+		darwin_barrier();
+		printf("adsp: %u: dtb segment %llu bytes at 0xa1900000, first word %#x\n", step, bsize, *(volatile uint32_t *)dst);
+		ml_io_unmap((vm_offset_t)dst, 0x80000);
+	}
+	result = scm("to authenticate the adsp dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, 0x24, 0, 0, &answer);
+	printf("adsp: %u: dtb auth result %d answer %#llx\n", step, result, answer);
+	return result == 0 && answer == 0;
+}
+
 /*
  * Android's kernel (this phone, dmesg): the image loaded at 8.92 s, "brought out of reset" at
  * 9.10, "error ready" 40 ms later; the audio services' protection domain up at 9.39.
@@ -1501,6 +1540,9 @@ step_start(void)
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
 		return false;
+	}
+	if (!dtb_load()) {
+		rails(0); rails_asked = false; lck_mtx_unlock(&dsp_lock); return false;
 	}
 	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
 	    &answer);
