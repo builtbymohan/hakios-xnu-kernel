@@ -23,7 +23,9 @@
  * Levels, boot-arg bt=N: -1 reads and says (the engine, its clocks and their preset rates, the pins, the supplies in
  * the command database), nothing written; 1 powers the controller, reads its version, and powers it down at the run's
  * end; 2 does all of it and hands the controller to Darwin. bt_fw=0 hands it over as its ROM runs, without the
- * firmware.
+ * firmware. The level can also be raised at run time over SSH: sysctl kern.darwin.bt_level=1 (then 2), and
+ * /private/var/darwin/bt-level holding the number is reapplied by rc.jobs at every boot (net_test btlevel), so
+ * Bluetooth levels no longer need a new boot payload.
  *
  * Registers: Linux's drivers/tty/serial/qcom_geni_serial.c, drivers/soc/qcom/qcom-geni-se.c and
  * drivers/pinctrl/qcom/pinctrl-msm.c. After board/bt_uart.c, which is written for a controller whose enable is a PMIC's
@@ -1496,19 +1498,22 @@ done:
 	thread_terminate(current_thread());
 }
 
-void
-darwin_bt_wcn6750_init(void)
+static int
+bt_start(int wanted)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("bt", &level, sizeof(level)) || (level != -1 && level != 1 && level != 2)) {
-		level = 0;
-		return;
+	if (wanted != -1 && wanted != 1 && wanted != 2) {
+		return EINVAL;
 	}
+	if (bt_state == 1 || bt_state == 2) {
+		return EBUSY;           /* bring-up under way, or already Darwin's */
+	}
+	level = wanted;
 	if (!darwin_board_has(DARWIN_HAS_BLUETOOTH_WCN6750)) {
 		say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\", and this is not one\n");
 		level = 0;
-		return;
+		return ENODEV;
 	}
 	{
 		const struct darwin_board *board = darwin_board();
@@ -1518,16 +1523,52 @@ darwin_bt_wcn6750_init(void)
 		    board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0) {
 			say("bt: incomplete bt-wcn6750 { }, clocks { }, pins { } or rpmh { }: nothing touched\n");
 			level = 0;
-			return;
+			return ENODEV;
 		}
 	}
+	/* a fresh run (the boot-arg one, or raised over SSH after a look/identify): as found again */
+	leaving = false;
+	en_changed = pins_changed = uart_changed = rcg_changed = false;
+	baud = BAUD_START;
+	say("bt: level %d asked for\n", level);
 	bt_state = 1;
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
-	} else {
-		bt_state = -1;
+		return 0;
+	}
+	bt_state = -1;
+	return EAGAIN;
+}
+
+void
+darwin_bt_wcn6750_init(void)
+{
+	int wanted;
+
+	if (PE_parse_boot_argn("bt", &wanted, sizeof(wanted))) {
+		(void)bt_start(wanted);
 	}
 }
+
+/*
+ * sysctl kern.darwin.bt_level: read the level last asked for; write -1, 1 or 2 to run that level now (over SSH,
+ * say), without a new boot payload. Refused while bring-up runs or the controller is already Darwin's. Persist
+ * across boots with the number in /private/var/darwin/bt-level (rc.jobs reapplies it through net_test btlevel).
+ */
+static int
+bt_level_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int wanted = level;
+	int error = sysctl_handle_int(oidp, &wanted, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		error = bt_start(wanted);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, bt_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, bt_level_sysctl, "I",
+    "Bluetooth WCN6750 level: write -1 look, 1 identify, 2 hand to Darwin");
 
 /* On the way back to the loader (the other processors stopped, interrupts off): the controller powered down */
 void

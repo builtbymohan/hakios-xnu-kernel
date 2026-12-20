@@ -37,6 +37,9 @@
  *                         broadcasts from its 5 GHz ones -- where "ssh" from such a computer says "no
  *                         route to host" although the phone is there. It is also something the phone
  *                         sends now and then, for an access point that sends idle stations away.
+ *   btlevel [N]           Bluetooth level: N, or the number in /private/var/darwin/bt-level, written to
+ *                         sysctl kern.darwin.bt_level (-1 look, 1 identify, 2 Darwin's); no file, nothing.
+ *                         A line of the default rc.jobs, so the level set over SSH survives reboots.
  *   wrongjoin             ask the radio to join the network it is on with a passphrase that is
  *                         wrong on purpose, through the request wifid uses (Apple80211's
  *                         ASSOCIATE), and say what the kernel answers: Apple80211's result number
@@ -766,6 +769,35 @@ nwpath(double seconds_to_watch)
 	nw_path_monitor_cancel(monitor);
 }
 
+static void
+btlevel(const char *arg)
+{
+	char text[32] = { 0 };
+	int level;
+
+	if (arg != NULL) {
+		snprintf(text, sizeof(text), "%s", arg);
+	} else {
+		FILE *file = fopen("/private/var/darwin/bt-level", "r");
+
+		if (file == NULL) {
+			return;         /* no level asked for: the boot-arg's stands */
+		}
+		(void)fgets(text, sizeof(text), file);
+		fclose(file);
+	}
+	level = atoi(text);
+	if (level != -1 && level != 1 && level != 2) {
+		printf("net_test: btlevel: \"%s\" is not -1, 1 or 2\n", text);
+		return;
+	}
+	if (sysctlbyname("kern.darwin.bt_level", NULL, NULL, &level, sizeof(level)) == 0) {
+		printf("net_test: btlevel %d asked of the kernel\n", level);
+	} else {
+		printf("net_test: btlevel %d refused: %s\n", level, strerror(errno));
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -820,6 +852,8 @@ main(int argc, char **argv)
 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
 				announce(argv[i + 1], atof(argv[i + 2]));
 				i += 2;
+			} else if (strcmp(step, "btlevel") == 0) {
+				btlevel(i + 1 < argc && (argv[i + 1][0] == '-' || (argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')) ? argv[++i] : NULL);
 			} else if (strcmp(step, "wrongjoin") == 0) {
 				wrongjoin();
 			} else {
