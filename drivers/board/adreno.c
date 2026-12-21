@@ -700,11 +700,11 @@ step_clocks(void)
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
 	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
-	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
+	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, !gen7_gpu()) ||
 	    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
-	    !clock_on(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true) ||
-	    !clock_on(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, true) ||
-	    !clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true) ||
+	    !clock_on(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, !gen7_gpu()) ||
+	    !clock_on(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, !gen7_gpu()) ||
+	    !clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, !gen7_gpu()) ||
 	    !clock_on(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false)) {
 		return false;
 	}
