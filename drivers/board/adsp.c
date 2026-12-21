@@ -1133,6 +1133,8 @@ dsp_ask_to_stop(uint32_t bound_ms)
 
 static void link_stop(void);
 
+static bool dtb_loaded;
+
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
 dsp_shutdown(const char *why)
@@ -1152,6 +1154,11 @@ dsp_shutdown(const char *why)
 		return false;
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
+	if (dtb_loaded) {
+		uint64_t dtb_answer = ~0ull;
+		(void)scm("to shut the adsp dtb down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, 0x24, 0, 0, &dtb_answer);
+		dtb_loaded = false;
+	}
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
@@ -1489,7 +1496,8 @@ dtb_load(void)
 	}
 	result = scm("to authenticate the adsp dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, 0x24, 0, 0, &answer);
 	printf("adsp: %u: dtb auth result %d answer %#llx\n", step, result, answer);
-	return result == 0 && answer == 0;
+	dtb_loaded = (result == 0 && answer == 0);
+	return dtb_loaded;
 }
 
 /*
@@ -2886,7 +2894,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		sleep_ms(10);
 	}
 	if (!glink.channel[CHANNEL_PMIC].open) {
-		tell("adsp: battmgr: the DSP has not opened PMIC_RTR_ADSP_APPS: nothing is asked\n");
+		tell("adsp: battmgr: the DSP has not opened PMIC_RTR_ADSP_APPS (other channels: \"%s\" \"%s\" \"%s\" \"%s\"): nothing is asked\n",
+		    glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
 		battmgr.runs = false;
 		thread_terminate(current_thread());
 	}
@@ -3331,9 +3340,13 @@ static bool keep;                       /* the DSP and the link stay up while th
 static void
 steps_over(uint32_t done)
 {
+	uint32_t battmgr_wanted = 1;
+
+	PE_parse_boot_argn("battmgr", &battmgr_wanted, sizeof(battmgr_wanted));
 	lck_mtx_lock(&dsp_lock);
-	if (dsp_started && done == last_step && keep) {
-		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
+	if (dsp_started && (done == last_step || (done == STEPS - 1 && battmgr_wanted != 0 && glink.up)) && keep) {
+		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s%s\n", link_runs ? ", and the link with it" : "",
+		    done < STEPS ? " (no apr_audio_svc; for battmgr)" : "");
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
 	}
@@ -3421,6 +3434,18 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		darwin_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		darwin_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+	} else if (step == STEPS - 1 && dsp_started && glink.up) {
+		uint32_t battmgr_wanted = 1;
+
+		PE_parse_boot_argn("battmgr", &battmgr_wanted, sizeof(battmgr_wanted));
+		if (battmgr_wanted != 0) {
+			tell("adsp: THE AUDIO DSP IS UP AND LINKED (no apr_audio_svc on this SoC; node %u, %u services, %llu ms): "
+			    "starting battery manager; it stays on\n", qrtr_peer, services, (now_us() - began) / 1000);
+			battmgr_start();
+		} else {
+			tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n",
+			    step + 1, last_write);
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
