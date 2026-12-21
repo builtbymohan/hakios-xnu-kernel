@@ -936,8 +936,8 @@ cx_ready(void)
 /*
  * dt: qcom,gmu "kgsl_gmu_reg" at 0x3d6a000, 0x34000 long. Offsets in a6xx_gmu.xml are in words.
  */
-static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: adreno { } gmu */
-#define GMU_WORD(n)             (4u * (n))
+static struct block gmu = { "gmu", 0, 0x37000 };                        /* soc: adreno { } gmu (cliffs: 0x3d68000, size 0x37000) */
+#define GMU_WORD(n)             (4u * (n) + (gen7_gpu() ? 0x2000u : 0u)) /* cliffs gmu base is 0x2000 below a6xx 0x3d6a000 */
 #define GMU_DTCM                GMU_WORD(0x1c00)        /* the processor's 16K of data memory (its code: 0x0c00) */
 #define GMU_DTCM_VERSIONS       GMU_WORD(0x1c00 + 0xff8) /* five words where loaded firmware carries its versions */
 #define GMU_CM3_SYSRESET        GMU_WORD(0x5000)        /* 1: the processor is held in reset */
@@ -980,22 +980,6 @@ step_first_words(void)
 		return false;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
-	if (gen7_gpu()) {
-		/* Verified safe CX GMU offsets from Android msm_kgsl.ko gen7_11_0_gmu_registers
-		 * (relative to gmu 0x3d68000). Do NOT touch gmu+0x2000 (0x3d6a000 = GMUGX, off). */
-		static const struct { const char *name; uint32_t off; } regs[] = {
-			{ "gmu_1f400", 0x15000 }, { "gmu_1f401", 0x15004 }, { "gmu_1f40f", 0x1503c },
-			{ "gmu_1f800", 0x16000 }, { "gmu_1f801", 0x16004 }, { "gmu_1f802", 0x16008 },
-			{ "gmu_1f804", 0x16010 }, { "gmu_1f813", 0x1604c }, { "gmu_1f840", 0x16100 },
-			{ "gmu_1f888", 0x16220 }, { "gmu_1f8a0", 0x16280 },
-		};
-		for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-			printf("adreno: %u: -> %s (+%#x)\n", step, regs[i].name, regs[i].off);
-			sleep_ms(10);
-			get(&gmu, regs[i].name, regs[i].off);
-		}
-		return true;
-	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	get(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG);
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
@@ -1197,22 +1181,6 @@ step_gmu_memory(void)
 		return false;
 	}
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
-	if (gen7_gpu()) {
-		/* Verified safe CX GMU offsets from Android msm_kgsl.ko gen7_11_0_gmu_registers
-		 * (relative to gmu 0x3d68000). Do NOT touch gmu+0x2000 (0x3d6a000 = GMUGX, off). */
-		static const struct { const char *name; uint32_t off; } regs[] = {
-			{ "gmu_1f400", 0x15000 }, { "gmu_1f401", 0x15004 }, { "gmu_1f40f", 0x1503c },
-			{ "gmu_1f800", 0x16000 }, { "gmu_1f801", 0x16004 }, { "gmu_1f802", 0x16008 },
-			{ "gmu_1f804", 0x16010 }, { "gmu_1f813", 0x1604c }, { "gmu_1f840", 0x16100 },
-			{ "gmu_1f888", 0x16220 }, { "gmu_1f8a0", 0x16280 },
-		};
-		for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-			printf("adreno: %u: -> %s (+%#x)\n", step, regs[i].name, regs[i].off);
-			sleep_ms(10);
-			get(&gmu, regs[i].name, regs[i].off);
-		}
-		return true;
-	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	for (int i = 0; i < 2; i++) {
 		was[i] = get(&gmu, "dtcm", GMU_DTCM + 4 * i);
@@ -4613,6 +4581,9 @@ blocks_of_board(void)
 	cx_misc.phys = board->adreno.cx_misc;
 	rscc.phys = board->adreno.rscc;
 	smmu.phys = board->adreno.smmu;
+	if (gen7_gpu()) {
+		smmu.size = 0x40000;            /* cliffs kgsl-smmu@3da0000: 32 pages x 0x1000 x 2 (24 matches, 22 contexts) */
+	}
 	pdc.phys = board->adreno.pdc;
 	tsens.phys = board->adreno.tsens;
 	return true;
