@@ -523,7 +523,7 @@ step_gpucc(void)
 	get(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR);
 	if (gen7_gpu()) { /* cliffs gpucc layout unknown: dump nonzero regs */
 		need(&gpucc);
-		for (uint32_t off = 0; off < 0xa000; off += 4) {
+		for (uint32_t off = 0x9000; off < 0xa000; off += 4) {
 			uint32_t v = rd(gpucc.base + off);
 			if (v) printf("adreno: %u: gpucc dump +%#x = %#x\n", step, off, v);
 		}
