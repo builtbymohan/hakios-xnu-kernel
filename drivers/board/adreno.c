@@ -1876,7 +1876,7 @@ step_gmu_firmware(void)
 #define GMU_RSCC_CONTROL_REQ    GMU_WORD(0x9307)
 #define GMU_AO_AHB_FENCE_CTRL   GMU_WORD(0x9310)
 #define GMU_AHB_FENCE_RANGE_0   GMU_WORD(0x9311)
-#define GMU_CHIP                (gpu_profile ? adreno642_gmu_chip_id(gpu_profile->chip_id) : 0x06035000)
+#define GMU_CHIP                (gpu_profile ? (gen7_gpu() ? gpu_profile->chip_id : adreno642_gmu_chip_id(gpu_profile->chip_id)) : 0x06035000)
 #define GMU_STARTED_MASK        0x1ff           /* of fw_init_result, for firmware newer than core 0x20010004 */
 #define GMU_STARTED             0x100
 #define GMU_FAILED              0xe00
@@ -1954,17 +1954,30 @@ step_gmu_start(void)
 	put(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG, 2);
 	put(&gmu, "hfi_qtbl_addr", GMU_HFI_QTBL_ADDR, GMU_HFI_ADDRESS);
 	put(&gmu, "hfi_qtbl_info", GMU_HFI_QTBL_INFO, 1);
-	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, 1u << 31 | (0xa << 2) << 18 | 0x8a0);
+	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, gen7_gpu() ? 0x80c808a0u : (1u << 31 | (0xa << 2) << 18 | 0x8a0));
 	put(&gmu, "cm3_cfg", GMU_CM3_CFG, 0x4052);
 	put(&gbif, "halt", GBIF_HALT, 0);
-	put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
-	put(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR, GMU_CHIP);
-	put(&gmu, "pwr_col_cp_msg", GMU_PWR_COL_CP_MSG, GMU_LOG_ADDRESS | (GMU_LOG_SIZE / 4096 - 1));
+	if (gen7_gpu()) {
+		/* Exact gen7_gmu_register_config writes from Android msm_kgsl.ko */
+		put(&gmu, "general_11 (log base)", GMU_WORD(0x51d0), GMU_LOG_ADDRESS);
+		put(&gmu, "general_8 (log hdr)", GMU_WORD(0x51cd), GMU_LOG_ADDRESS | (GMU_LOG_SIZE / 4096 - 1));
+		put(&gmu, "general_9", GMU_WORD(0x51ce), 0);
+		put(&gmu, "general_10", GMU_WORD(0x51cf), 0);
+	} else {
+		put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
+		put(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR, GMU_CHIP);
+		put(&gmu, "pwr_col_cp_msg", GMU_PWR_COL_CP_MSG, GMU_LOG_ADDRESS | (GMU_LOG_SIZE / 4096 - 1));
+	}
 	put(&gmu, "sys_bus_config", GMU_SYS_BUS_CONFIG, 1);
 	put(&gmu, "icache_config", GMU_ICACHE_CONFIG, 1);
 	put(&gmu, "dcache_config", GMU_DCACHE_CONFIG, 1);
-	put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400);
-	set(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL, GMU_RPMH_CTRL_ALL);
+	if (gen7_gpu()) {
+		uint32_t v = get(&gmu, "gmu_1f841", GMU_WORD(0x5041));
+		put(&gmu, "gmu_1f841", GMU_WORD(0x5041), (v & 0xffu) | 0x19171300u);
+	} else {
+		put(&gmu, "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400);
+		set(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL, GMU_RPMH_CTRL_ALL);
+	}
 	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 0xffffffff);
 
 	gmu_runs = true;
@@ -1979,6 +1992,23 @@ step_gmu_start(void)
 	get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
 	if (space_faulted(&gmu_space) || (result & GMU_STARTED_MASK) != GMU_STARTED) {
 		printf("adreno: %u: the GMU's firmware does not come up\n", step);
+		if (gen7_gpu()) {
+			volatile uint32_t *lg = (volatile uint32_t *)block_uncached(&gmu_log);
+			volatile uint32_t *hf = (volatile uint32_t *)block_uncached(&gmu_hfi);
+			if (lg) {
+				printf("adreno: %u: gmu_log raw:", step);
+				for (int k = 0; k < 16; k++) printf(" %x", lg[k]);
+				printf("\n");
+			}
+			if (hf) {
+				printf("adreno: %u: gmu_hfi raw:", step);
+				for (int k = 0; k < 8; k++) printf(" %x", hf[k]);
+				printf("\n");
+			}
+			printf("adreno: %u: gmu_dtcm+0:", step);
+			for (int k = 0; k < 8; k++) printf(" %x", rd(gmu.base + GMU_DTCM + 4 * k));
+			printf("\n");
+		}
 		gmu_post_mortem();
 		return false;
 	}
