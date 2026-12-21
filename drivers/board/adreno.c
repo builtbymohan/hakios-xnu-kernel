@@ -980,6 +980,7 @@ step_first_words(void)
 		return false;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
+	if (gen7_gpu()) { get(&gmu, "gmu_base0", 0); return true; }
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	get(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG);
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
@@ -1181,6 +1182,7 @@ step_gmu_memory(void)
 		return false;
 	}
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (gen7_gpu()) { get(&gmu, "gmu_base0", 0); return true; }
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	for (int i = 0; i < 2; i++) {
 		was[i] = get(&gmu, "dtcm", GMU_DTCM + 4 * i);
