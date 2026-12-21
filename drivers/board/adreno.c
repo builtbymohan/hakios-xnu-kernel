@@ -913,7 +913,7 @@ cx_ready(void)
 		return false;
 	}
 	gmu_clock = rd(gpucc.base + GPUCC_CX_GMU_CBCR);
-	if (!cx_is_on() || (gmu_clock & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
+	if (!cx_is_on() || (!gen7_gpu() && (gmu_clock & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE)) {
 		printf("adreno: %u: needs CX on (it is %s) and the GMU's clock running (cx_gmu %#x): steps 4 and 5\n", step,
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
