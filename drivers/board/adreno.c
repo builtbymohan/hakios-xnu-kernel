@@ -116,6 +116,7 @@
 #include "time.h"
 
 static const struct adreno_board_profile *gpu_profile;
+static bool gen7_gpu(void) { return gpu_profile && (gpu_profile->chip_id >> 24) == 0x43; } /* Adreno 735 gen7 */
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
 static uint32_t step;                   /* the one being performed */
@@ -461,14 +462,15 @@ step_fuses(void)
  * registers answer only while gcc_gpu_cfg_ahb runs, which Linux turns on for good when it
  * starts (gcc-sc7280.c, the end of the probe function).
  */
-static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc: adreno { } gpucc */
+static struct block gpucc = { "gpucc", 0, 0xa000 };
+static bool gen7_gpu(void);                     /* soc: adreno { } gpucc */
 #define GPUCC_PLL0_MODE         0x0000          /* the 3D core's PLL: bit 31 locked, bit 0 output on; +4: times 19.2 MHz */
 #define GPUCC_PLL1_MODE         0x0100          /* a 500 MHz PLL, an alternative source for the GMU's clock */
 #define GPUCC_CXO_AON_CBCR      0x1004
 #define GPUCC_GX_SW_RESET       0x1008          /* dt: gpu_gx_sw_reset */
-#define GPUCC_GX_GDSCR          0x100c          /* dt: gpu_gx_gdsc, the 3D core's power switch: the GMU's to operate */
+#define GPUCC_GX_GDSCR          (gen7_gpu() ? 0x9034 : 0x100c)          /* dt: gpu_gx_gdsc, the 3D core's power switch: the GMU's to operate */
 #define GPUCC_GX_GMU_CBCR       0x1064
-#define GPUCC_CX_GDSCR          0x106c          /* dt: gpu_cx_gdsc */
+#define GPUCC_CX_GDSCR          (gen7_gpu() ? 0x908c : 0x106c)          /* dt: gpu_cx_gdsc */
 #define GPUCC_AHB_CBCR          0x1078          /* gpu_cc_ahb_clk: the register bus inside the GPU block */
 #define GPUCC_CX_GMU_CBCR       0x1098          /* gpu_cc_cx_gmu_clk: the GMU */
 #define GPUCC_CXO_CBCR          0x109c          /* gpu_cc_cxo_clk: the crystal, for the GMU's timers */
@@ -477,7 +479,7 @@ static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc: 
 #define GPUCC_HUB_AON_CBCR      0x1178          /* gpu_cc_hub_aon_clk */
 #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
-#define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
+#define GPUCC_CX_HW_CTRL        (gen7_gpu() ? 0x90a0 : 0x1540)          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
 #define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
 #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
 
