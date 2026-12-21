@@ -474,10 +474,10 @@ static bool gen7_gpu(void);                     /* soc: adreno { } gpucc */
 #define GPUCC_AHB_CBCR          (gen7_gpu() ? 0x9070 : 0x1078)          /* gpu_cc_ahb_clk: the register bus inside the GPU block */
 #define GPUCC_CX_GMU_CBCR       (gen7_gpu() ? 0x9074 : 0x1098)          /* gpu_cc_cx_gmu_clk: the GMU */
 #define GPUCC_CXO_CBCR          (gen7_gpu() ? 0x9078 : 0x109c)          /* gpu_cc_cxo_clk: the crystal, for the GMU's timers */
-#define GPUCC_GMU_RCGR          0x1120          /* gpu_cc_gmu_clk_src: +0 command, +4 source and divider */
+#define GPUCC_GMU_RCGR          (gen7_gpu() ? 0x9318 : 0x1120)          /* gpu_cc_gmu_clk_src: +0 command, +4 source and divider */
 #define GPUCC_CB_CBCR           (gen7_gpu() ? 0x907c : 0x1170)          /* gpu_cc_cb_clk: Linux keeps it on always */
 #define GPUCC_HUB_AON_CBCR      (gen7_gpu() ? 0x9080 : 0x1178)          /* gpu_cc_hub_aon_clk */
-#define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
+#define GPUCC_HUB_RCGR          (gen7_gpu() ? 0x93ec : 0x117c)          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   (gen7_gpu() ? 0x9084 : 0x1204)          /* gpu_cc_hub_cx_int_clk */
 #define GPUCC_CX_HW_CTRL        (gen7_gpu() ? 0x90a0 : 0x1540)          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
 #define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
@@ -693,8 +693,8 @@ step_clocks(void)
 	}
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
-	if (!gen7_gpu() && (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {       /* 300 MHz / 2 */
+	if ((!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
 		return false;
 	}
 
