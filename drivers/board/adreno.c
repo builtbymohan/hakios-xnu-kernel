@@ -709,7 +709,7 @@ step_clocks(void)
 		return false;
 	}
 	if (gen7_gpu()) { /* enable whole CBCR cluster: cx_gmu mapping unproven */
-		for (uint32_t off = 0x9060; off <= 0x9108; off += 4) { if (off > 0x9084 && off < 0x90d0) continue;
+		for (uint32_t off = 0x9060; off <= 0x91fc; off += 4) { if (off > 0x9084 && off < 0x90d0) continue;
 			uint32_t v = rd(gpucc.base + off);
 			wr(gpucc.base + off, v | 1);
 			printf("adreno: %u: gpucc cluster +%#x %#x -> %#x\n", step, off, v, rd(gpucc.base + off));
