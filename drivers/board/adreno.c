@@ -708,7 +708,15 @@ step_clocks(void)
 	    !clock_on(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false)) {
 		return false;
 	}
-	return gen7_gpu() ? true : measure_clocks();
+	if (gen7_gpu()) { /* enable whole CBCR cluster: cx_gmu mapping unproven */
+		for (uint32_t off = 0x9060; off <= 0x9084; off += 4) {
+			uint32_t v = rd(gpucc.base + off);
+			wr(gpucc.base + off, v | 1);
+			printf("adreno: %u: gpucc cluster +%#x %#x -> %#x\n", step, off, v, rd(gpucc.base + off));
+		}
+		return true;
+	}
+	return measure_clocks();
 }
 
 /*
