@@ -216,7 +216,14 @@ bt_sleep_ms(uint32_t ms)
 static void
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
-	wr(GPIO_CFG(pin), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
+	uint32_t before = rd(GPIO_CFG(pin));
+	uint32_t value = pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0);
+
+	/* On eGPIO-capable pins (bit 11 egpio_present), bit 12 (egpio_enable) hands control to APSS TLMM. */
+	if (before & (1u << 11)) {
+		value |= 1u << 12;
+	}
+	wr(GPIO_CFG(pin), value);
 }
 
 static void
@@ -1325,10 +1332,16 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 	struct bt_qca_version v = { 0 };
 	static const uint8_t getver[] = { 1, 0x00, 0xfc, 1, BT_QCA_VERSION_REQUEST };
 	int fw = 1;
+	uint32_t delay_ms = 0;
 	bool answered = false;
 
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
 	PE_parse_boot_argn("bt_nvm", &nvm_mode, sizeof(nvm_mode));
+	PE_parse_boot_argn("bt_delay", &delay_ms, sizeof(delay_ms));
+	if (delay_ms > 0) {
+		say("bt: waiting %u ms before bring-up (bt_delay)\n", delay_ms);
+		bt_sleep_ms(delay_ms);
+	}
 	board_row = darwin_board();
 	pins[0] = W->uart_pins[0], pins[1] = W->uart_pins[1], pins[2] = W->uart_pins[2], pins[3] = W->uart_pins[3];
 	pins[4] = W->enable, pins[5] = W->sw_ctrl;
@@ -1361,11 +1374,29 @@ bt_thread(__unused void *argument, __unused wait_result_t result)
 	}
 	uart_say("set up");
 	uart_loopback();
-	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high, 50 ms each */
+	/* hci_qca.c's qca_regulator_init(): BT_EN low, then high; watch CTS/RX/SW_CTRL up to 3 s */
 	bt_sleep_ms(50);
 	gpio_set(W->enable, true);
-	bt_sleep_ms(500);
-	say("bt: BT_EN high; SW_CTRL %u\n", gpio_get(W->sw_ctrl));
+	say("bt: BT_EN gpio%u now cfg %#x io %#x (reads %u)\n", W->enable, rd(GPIO_CFG(W->enable)),
+	    rd(GPIO_IO(W->enable)), gpio_get(W->enable));
+	{
+		unsigned prev = ~0u;
+		for (unsigned ms = 0; ms <= 3000; ms += 20) {
+			unsigned cts = gpio_get(W->uart_pins[0]);
+			unsigned rx = gpio_get(W->uart_pins[3]);
+			unsigned sw = gpio_get(W->sw_ctrl);
+			unsigned cur = cts | (rx << 1) | (sw << 2);
+			if (cur != prev) {
+				say("bt: +%u ms after BT_EN high: CTS %u RX %u SW_CTRL %u\n", ms, cts, rx, sw);
+				prev = cur;
+			}
+			if (ms >= 50 && cts == 0 && rx == 1) {
+				bt_sleep_ms(50);
+				break;
+			}
+			bt_sleep_ms(20);
+		}
+	}
 	uart_say("powered");
 	/* what the lines did while the controller came up (a break, a stray byte) out of the FIFO (Linux reopens the port) */
 	uart_restart_rx();
