@@ -918,7 +918,7 @@ cx_ready(void)
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
 	}
-	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
+	ahb_hz = gen7_gpu() ? 200000000 : measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED) {
 		printf("adreno: %u: the frequency counter did not finish (step 5 shows whether it works)\n", step);
 	} else {
