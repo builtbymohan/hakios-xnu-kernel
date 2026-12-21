@@ -1673,7 +1673,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNEL_ADSP_APPS, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -1716,6 +1716,8 @@ static struct {
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
 		/* FastRPC's (board/fastrpc.c): its answers are 16 bytes each, a context and a value */
 		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x40, 16 }, { 0x200, 2 }, { 0, 0 } } },
+		/* AudioReach / SPF over GPR (SM8635 cliffs: dt qcom,glink-channels = "adsp_apps", intents 0x200 x 20) */
+		[CHANNEL_ADSP_APPS] = { .name = "adsp_apps", .ours = 5, .intents = { { 0x200, 20 }, { 0x1000, 4 }, { 0, 0 } } },
 	},
 };
 
@@ -3042,6 +3044,176 @@ battmgr_start(void)
 	}
 }
 
+/* ---- GPR / AudioReach SPF probe on the channel adsp_apps --------------------------------------------- */
+
+#define GPR_DOMAIN_ADSP         2
+#define GPR_DOMAIN_APPS         3
+#define GPR_PORT_APM            0x00000001u
+#define GPR_PORT_PRM            0x00000007u
+#define GPR_PORT_OURS           0x00001001u
+#define GPR_BASIC_RSP_RESULT    0x02001005u
+#define APM_CMD_GET_SPF_STATE   0x01001021u
+#define APM_RSP_GET_SPF_STATE   0x02001007u
+#define PRM_CMD_REQUEST_HW_RSC  0x0100100fu
+#define PRM_RSP_REQUEST_HW_RSC  0x02001002u
+
+struct gpr_hdr {
+	uint32_t hdr_info;      /* version:4 | hdr_size_words:4 | pkt_size_bytes:24 */
+	uint32_t domains;       /* dst_domain:8 | src_domain:8 | reserved:16 */
+	uint32_t src_port;
+	uint32_t dst_port;
+	uint32_t token;
+	uint32_t opcode;
+};
+
+static struct {
+	volatile uint32_t answers;
+	volatile uint32_t done_count;
+	uint32_t done_status;
+	uint32_t opcode, token, length;
+	uint32_t words[16];
+	bool wanted;
+	volatile bool runs;
+} gpr_state;
+
+static void
+gpr_input(const uint8_t *data, uint32_t length)
+{
+	struct gpr_hdr h;
+
+	if (length < sizeof(h)) {
+		tell("adsp: gpr: < short packet %u bytes\n", length);
+		return;
+	}
+	memcpy(&h, data, sizeof(h));
+	if (h.opcode == 0x05001004u) {
+		uint32_t st = 0;
+		if (length >= sizeof(h) + 16) {
+			memcpy(&st, data + sizeof(h) + 12, 4);
+		}
+		gpr_state.done_status = st;
+		if (os_atomic_load(&gpr_state.done_count, relaxed) < 4 || st != 0) {
+			tell("adsp: gpr: < DONE_V2 #%u token %#x status %#x\n",
+			    os_atomic_load(&gpr_state.done_count, relaxed) + 1, h.token, st);
+		}
+		os_atomic_inc(&gpr_state.done_count, release);
+		return;
+	}
+	gpr_state.opcode = h.opcode;
+	gpr_state.token = h.token;
+	gpr_state.length = length - (uint32_t)sizeof(h);
+	bzero(gpr_state.words, sizeof(gpr_state.words));
+	if (gpr_state.length > 0) {
+		uint32_t copy = gpr_state.length < sizeof(gpr_state.words) ? gpr_state.length : (uint32_t)sizeof(gpr_state.words);
+		memcpy(gpr_state.words, data + sizeof(h), copy);
+	}
+	tell("adsp: gpr: < opcode %#x token %u src %#x dst %#x len %u w0 %#x w1 %#x\n",
+	    h.opcode, h.token, h.src_port, h.dst_port, gpr_state.length, gpr_state.words[0], gpr_state.words[1]);
+	os_atomic_inc(&gpr_state.answers, release);
+}
+
+static int
+gpr_send_raw(uint32_t dst_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t plen)
+{
+	uint8_t buf[sizeof(struct gpr_hdr) + 512];
+	struct gpr_hdr *h = (struct gpr_hdr *)buf;
+	uint32_t total = (uint32_t)sizeof(*h) + plen;
+
+	if (plen > 512) {
+		return EMSGSIZE;
+	}
+	h->hdr_info = (6u << 4) | (total << 8);
+	h->domains = GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8);
+	h->src_port = GPR_PORT_OURS;
+	h->dst_port = dst_port;
+	h->token = token;
+	h->opcode = opcode;
+	if (plen > 0 && payload != NULL) {
+		memcpy(buf + sizeof(*h), payload, plen);
+	}
+	return glink_send(&glink.channel[CHANNEL_ADSP_APPS], buf, total);
+}
+
+static bool
+gpr_send_wait(uint32_t dst_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t plen, uint32_t wait_ms)
+{
+	uint32_t before = os_atomic_load(&gpr_state.answers, acquire);
+	int rc = gpr_send_raw(dst_port, token, opcode, payload, plen);
+
+	if (rc != 0) {
+		tell("adsp: gpr: send opcode %#x to %#x failed (%d)\n", opcode, dst_port, rc);
+		return false;
+	}
+	for (unsigned ms = 0; ms < wait_ms && gpr_state.wanted && glink.up; ms += 10) {
+		if (os_atomic_load(&gpr_state.answers, acquire) != before) {
+			return true;
+		}
+		sleep_ms(10);
+	}
+	tell("adsp: gpr: no answer to opcode %#x (port %#x) in %u ms\n", opcode, dst_port, wait_ms);
+	return false;
+}
+
+#include "gpr_audio.h"
+
+static void
+gpr_probe_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	bool ready = false;
+	uint32_t gpr_sound = 0;
+
+	gpr_state.runs = true;
+	for (unsigned ms = 0; ms < 10000 && gpr_state.wanted && !glink.channel[CHANNEL_ADSP_APPS].open; ms += 20) {
+		sleep_ms(20);
+	}
+	if (!glink.channel[CHANNEL_ADSP_APPS].open) {
+		tell("adsp: gpr: the DSP has not opened \"adsp_apps\" (others: \"%s\" \"%s\" \"%s\" \"%s\")\n",
+		    glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
+		gpr_state.runs = false;
+		thread_terminate(current_thread());
+	}
+	tell("adsp: gpr: \"adsp_apps\" is open (theirs %u, ours %u); asking APM for SPF state\n",
+	    glink.channel[CHANNEL_ADSP_APPS].theirs, glink.channel[CHANNEL_ADSP_APPS].ours);
+	for (unsigned tries = 0; tries < 5 && gpr_state.wanted; tries++) {
+		if (gpr_send_wait(GPR_PORT_APM, 1 + tries, APM_CMD_GET_SPF_STATE, NULL, 0, 1000)) {
+			if (gpr_state.opcode == APM_RSP_GET_SPF_STATE && gpr_state.words[0] == 1) {
+				tell("adsp: gpr: SPF IS READY!\n");
+				ready = true;
+				break;
+			}
+		}
+		sleep_ms(300);
+	}
+	if (ready && PE_parse_boot_argn("gpr_sound", &gpr_sound, sizeof(gpr_sound)) && gpr_sound != 0) {
+		ga_run(gpr_sound);
+	}
+	gpr_state.runs = false;
+	thread_terminate(current_thread());
+}
+
+static void
+gpr_probe_start(void)
+{
+	thread_t thread;
+
+	if (gpr_state.runs) {
+		return;
+	}
+	gpr_state.wanted = true;
+	if (kernel_thread_start(gpr_probe_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+static void
+gpr_probe_stop(void)
+{
+	gpr_state.wanted = false;
+	for (unsigned ms = 0; ms < 1000 && gpr_state.runs; ms++) {
+		sleep_ms(1);
+	}
+}
+
 static void
 battmgr_stop(void)
 {
@@ -3113,6 +3285,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				battmgr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_FASTRPC) {
 				darwin_fastrpc_input(packet->data, packet->length);
+			} else if (from == CHANNEL_ADSP_APPS) {
+				gpr_input(packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
 			}
@@ -3357,6 +3531,7 @@ steps_over(uint32_t done)
 void
 darwin_adsp_stop(void)
 {
+	gpr_probe_stop();
 	battmgr_stop();
 	darwin_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
 	darwin_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
@@ -3440,8 +3615,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		PE_parse_boot_argn("battmgr", &battmgr_wanted, sizeof(battmgr_wanted));
 		if (battmgr_wanted != 0) {
 			tell("adsp: THE AUDIO DSP IS UP AND LINKED (no apr_audio_svc on this SoC; node %u, %u services, %llu ms): "
-			    "starting battery manager; it stays on\n", qrtr_peer, services, (now_us() - began) / 1000);
+			    "starting battery manager and GPR probe; it stays on\n", qrtr_peer, services, (now_us() - began) / 1000);
 			battmgr_start();
+			gpr_probe_start();
 		} else {
 			tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n",
 			    step + 1, last_write);

@@ -608,15 +608,34 @@ put(struct amplifier *a, uint8_t reg, uint16_t value)
 	if (broken) {
 		return false;
 	}
-	if (!register_write(a->address, reg, value)) {
-		say("speaker: the amplifier %s: 0x%02x <- 0x%04x NOT ACKNOWLEDGED\n", a->where, reg, value);
-		power_down_now("a write was not acknowledged");
-		return false;
-	}
-	if (!register_read(a->address, reg, &after)) {
-		say("speaker: the amplifier %s: 0x%02x <- 0x%04x, NOT READ BACK\n", a->where, reg, value);
-		power_down_now("a register could not be read back");
-		return false;
+	for (unsigned retry = 0; retry < 3; retry++) {
+		if (!register_write(a->address, reg, value)) {
+			if (retry == 2) {
+				say("speaker: the amplifier %s: 0x%02x <- 0x%04x NOT ACKNOWLEDGED\n", a->where, reg, value);
+				power_down_now("a write was not acknowledged");
+				return false;
+			}
+			wait_ms(1);
+			continue;
+		}
+		if (!register_read(a->address, reg, &after)) {
+			if (retry == 2) {
+				say("speaker: the amplifier %s: 0x%02x <- 0x%04x, NOT READ BACK\n", a->where, reg, value);
+				power_down_now("a register could not be read back");
+				return false;
+			}
+			wait_ms(1);
+			continue;
+		}
+		if (after == value) {
+			break;
+		}
+		if (after == 0xffff && retry < 2 && !leaving) {
+			say("speaker: the amplifier %s: 0x%02x <- 0x%04x read 0xffff (retry %u)\n", a->where, reg, value, retry + 1);
+			wait_ms(1);
+			continue;
+		}
+		break;
 	}
 	say("speaker: the amplifier %s: 0x%02x <- 0x%04x, reads 0x%04x%s\n", a->where, reg, value, after, after == value ? "" :
 	    ": NOT AS WRITTEN");
@@ -630,11 +649,22 @@ put(struct amplifier *a, uint8_t reg, uint16_t value)
 static bool
 get(struct amplifier *a, uint8_t reg, uint16_t *value)
 {
-	if (!register_read(a->address, reg, value)) {
-		say("speaker: the amplifier %s: 0x%02x NOT READ\n", a->where, reg);
-		return false;
+	for (unsigned retry = 0; retry < 3; retry++) {
+		if (register_read(a->address, reg, value)) {
+			if (*value == 0xffff && reg != AW_SYSINTM && retry < 2 && !leaving) {
+				say("speaker: the amplifier %s: 0x%02x read 0xffff (retry %u)\n", a->where, reg, retry + 1);
+				wait_ms(1);
+				continue;
+			}
+			return true;
+		}
+		if (retry < 2 && !leaving) {
+			wait_ms(1);
+			continue;
+		}
 	}
-	return true;
+	say("speaker: the amplifier %s: 0x%02x NOT READ\n", a->where, reg);
+	return false;
 }
 
 /* The bits of 0x04 named in `bits' set or cleared, the rest as they read. */
@@ -1139,6 +1169,58 @@ show_power(void)
 	 */
 }
 
+void
+darwin_speaker_reset_high(void)
+{
+	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261) || darwin_board()->pins.tlmm == 0) {
+		return;
+	}
+	if (tlmm == 0) {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+	(void)wired();
+	/* chenfeng AW88261: reset 152 (0x34, ch0), reset 76 (0x35, ch1), spksw 98 (high on Android) */
+	gpio_output(76, true, PULL_NONE, 2);
+	gpio_output(152, true, PULL_NONE, 2);
+	gpio_output(98, true, PULL_NONE, 2);
+	say("speaker: resets 76=%u 152=%u and spksw 98=%u driven high\n",
+	    gpio_get(76), gpio_get(152), gpio_get(98));
+	wait_ms(50);
+}
+
+bool
+darwin_speaker_check_pll(void)
+{
+	bool all_locked = true;
+
+	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261) || darwin_board()->pins.tlmm == 0 || !wired()) {
+		return false;
+	}
+	if (tlmm == 0) {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint16_t id = 0, st = 0, ctrl = 0, i2s1 = 0;
+
+		if (!register_read(amplifiers[i].address, AW_ID, &id)) {
+			say("speaker: %s: no answer on I2C\n", amplifiers[i].where);
+			all_locked = false;
+			continue;
+		}
+		(void)register_read(amplifiers[i].address, AW_SYSST, &st);
+		(void)register_read(amplifiers[i].address, AW_SYSCTRL, &ctrl);
+		(void)register_read(amplifiers[i].address, 0x06, &i2s1);
+		say("speaker: %s: id=0x%04x st=0x%04x (%s) ctrl=0x%04x i2s1=0x%04x\n",
+		    amplifiers[i].where, id, st,
+		    (st & SYSST_PLL_CHECK) == SYSST_PLL_CHECK ? "PLL+CLK LOCKED" : "no lock",
+		    ctrl, i2s1);
+		if ((st & SYSST_PLL_CHECK) != SYSST_PLL_CHECK) {
+			all_locked = false;
+		}
+	}
+	return all_locked;
+}
+
 static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1153,12 +1235,7 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 	if (probe_level >= 2) {
 		uint32_t spk_reset = 0;
 		if (PE_parse_boot_argn("spk_reset", &spk_reset, sizeof(spk_reset)) && spk_reset) {
-			/* chenfeng AW882xx: reset 76 (0x35), 152 (0x34), spksw 98 */
-			gpio_output(76, true, PULL_NONE, 2);
-			gpio_output(152, true, PULL_NONE, 2);
-			gpio_output(98, false, PULL_NONE, 2);
-			say("speaker: resets 76/152 and spksw 98 driven high\n");
-			delay_for_interval(50, NSEC_PER_MSEC);
+			darwin_speaker_reset_high();
 		}
 		show_amplifiers();
 	}

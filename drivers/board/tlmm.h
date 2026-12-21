@@ -36,7 +36,13 @@
 static inline void __attribute__((unused))
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
-	wr(GPIO_CFG(pin), pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0));
+	uint32_t value = pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0);
+
+	/* On eGPIO-capable pins (bit 11 egpio_present), bit 12 (egpio_enable) hands control to APSS TLMM. */
+	if (rd(GPIO_CFG(pin)) & (1u << 11)) {
+		value |= 1u << 12;
+	}
+	wr(GPIO_CFG(pin), value);
 }
 
 static inline void __attribute__((unused))

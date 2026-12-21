@@ -67,6 +67,8 @@ void darwin_camera_quiesce(void);      /* whatever of them was switched on, off:
  * Android's driver sets them up, from Android's own configuration file (see there).
  */
 bool darwin_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
+void darwin_speaker_reset_high(void);  /* board reset/switch pins high, wait 50 ms (chenfeng AW88261) */
+bool darwin_speaker_check_pll(void);   /* read-only status/I2SCTRL1 dump; true if both report PLL+CLK locked */
 bool darwin_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
 bool darwin_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
 bool darwin_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
