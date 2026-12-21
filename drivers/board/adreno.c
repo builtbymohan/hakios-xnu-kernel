@@ -465,23 +465,24 @@ step_fuses(void)
 static struct block gpucc = { "gpucc", 0, 0xa000 };
 static bool gen7_gpu(void);                     /* soc: adreno { } gpucc */
 #define GPUCC_PLL0_MODE         0x0000          /* the 3D core's PLL: bit 31 locked, bit 0 output on; +4: times 19.2 MHz */
-#define GPUCC_PLL1_MODE         0x0100          /* a 500 MHz PLL, an alternative source for the GMU's clock */
-#define GPUCC_CXO_AON_CBCR      (gen7_gpu() ? 0x9060 : 0x1004)
+#define GPUCC_PLL1_MODE         (gen7_gpu() ? 0x1000 : 0x0100)  /* cliffs: gpu_cc_pll1 at 0x1000 */
+#define GPUCC_CXO_AON_CBCR      (gen7_gpu() ? 0x90dc : 0x1004)  /* cliffs: gpu_cc_sleep_clk */
 #define GPUCC_GX_SW_RESET       0x1008          /* dt: gpu_gx_sw_reset */
-#define GPUCC_GX_GDSCR          (gen7_gpu() ? 0x9034 : 0x100c)          /* dt: gpu_gx_gdsc, the 3D core's power switch: the GMU's to operate */
-#define GPUCC_GX_GMU_CBCR       (gen7_gpu() ? 0x906c : 0x1064)
-#define GPUCC_CX_GDSCR          (gen7_gpu() ? 0x908c : 0x106c)          /* dt: gpu_cx_gdsc */
-#define GPUCC_AHB_CBCR          (gen7_gpu() ? 0x9070 : 0x1078)          /* gpu_cc_ahb_clk: the register bus inside the GPU block */
-#define GPUCC_CX_GMU_CBCR       (gen7_gpu() ? 0x9074 : 0x1098)          /* gpu_cc_cx_gmu_clk: the GMU */
-#define GPUCC_CXO_CBCR          (gen7_gpu() ? 0x9078 : 0x109c)          /* gpu_cc_cxo_clk: the crystal, for the GMU's timers */
-#define GPUCC_GMU_RCGR          (gen7_gpu() ? 0x9318 : 0x1120)          /* gpu_cc_gmu_clk_src: +0 command, +4 source and divider */
-#define GPUCC_CB_CBCR           (gen7_gpu() ? 0x907c : 0x1170)          /* gpu_cc_cb_clk: Linux keeps it on always */
-#define GPUCC_HUB_AON_CBCR      (gen7_gpu() ? 0x9080 : 0x1178)          /* gpu_cc_hub_aon_clk */
-#define GPUCC_HUB_RCGR          (gen7_gpu() ? 0x93ec : 0x117c)          /* gpu_cc_hub_clk_src */
-#define GPUCC_HUB_CX_INT_CBCR   (gen7_gpu() ? 0x9084 : 0x1204)          /* gpu_cc_hub_cx_int_clk */
-#define GPUCC_CX_HW_CTRL        (gen7_gpu() ? 0x90a0 : 0x1540)          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
+#define GPUCC_GX_GDSCR          (gen7_gpu() ? 0x9034 : 0x100c)  /* dt: gpu_gx_gdsc, the 3D core's power switch: the GMU's to operate */
+#define GPUCC_GX_GMU_CBCR       (gen7_gpu() ? 0x90f8 : 0x1064)  /* cliffs: gpu_cc_cx_ff_clk */
+#define GPUCC_CX_GDSCR          (gen7_gpu() ? 0x908c : 0x106c)  /* dt: gpu_cx_gdsc */
+#define GPUCC_AHB_CBCR          (gen7_gpu() ? 0x90c8 : 0x1078)  /* gpu_cc_ahb_clk (cliffs verified: gpucc-cliffs.ko) */
+#define GPUCC_CX_GMU_CBCR       (gen7_gpu() ? 0x90e4 : 0x1098)  /* gpu_cc_cx_gmu_clk (cliffs verified) */
+#define GPUCC_CXO_CBCR          (gen7_gpu() ? 0x90f0 : 0x109c)  /* gpu_cc_cxo_clk (cliffs verified) */
+#define GPUCC_GMU_RCGR          (gen7_gpu() ? 0x9168 : 0x1120)  /* gpu_cc_gmu_clk_src (cliffs verified) */
+#define GPUCC_CB_CBCR           (gen7_gpu() ? 0x90cc : 0x1170)  /* cliffs: gpu_cc_crc_ahb_clk */
+#define GPUCC_HUB_AON_CBCR      (gen7_gpu() ? 0x9198 : 0x1178)  /* gpu_cc_hub_aon_clk (cliffs verified) */
+#define GPUCC_HUB_RCGR          (gen7_gpu() ? 0x919c : 0x117c)  /* gpu_cc_hub_clk_src (cliffs verified) */
+#define GPUCC_HUB_CX_INT_CBCR   (gen7_gpu() ? 0x90f4 : 0x1204)  /* gpu_cc_hub_cx_int_clk (cliffs verified) */
+#define GPUCC_MEMNOC_GFX_CBCR   0x90fc                          /* cliffs: gpu_cc_memnoc_gfx_clk (verified) */
+#define GPUCC_CX_HW_CTRL        (gen7_gpu() ? 0x90a0 : 0x1540)  /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
 #define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
-#define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
+#define GPUCC_SMMU_VOTE_CBCR    (gen7_gpu() ? 0x7000 : 0x5000)  /* gpu_cc_hlos1_vote_gpu_smmu_clk (cliffs verified) */
 
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
 #define GDSC_HW_CONTROL         (1u << 1)       /* something else than software operates it */
@@ -693,8 +694,9 @@ step_clocks(void)
 	}
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
-	if (!gen7_gpu() && !clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	if (!gen7_gpu() &&
+	    (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||      /* 300 MHz / 1.5 */
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {      /* 300 MHz / 2 */
 		return false;
 	}
 
@@ -708,12 +710,10 @@ step_clocks(void)
 	    !clock_on(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false)) {
 		return false;
 	}
-	if (gen7_gpu()) { /* enable whole CBCR cluster: cx_gmu mapping unproven */
-		for (uint32_t off = 0x9060; off <= 0x9084; off += 4) { if (off > 0x9084 && off < 0x90d0) continue;
-			uint32_t v = rd(gpucc.base + off);
-			wr(gpucc.base + off, v | 1);
-			printf("adreno: %u: gpucc cluster +%#x %#x -> %#x\n", step, off, v, rd(gpucc.base + off));
-		}
+	if (gen7_gpu()) {
+		(void)clock_on(&gpucc, "sleep", GPUCC_CXO_AON_CBCR, false);
+		(void)clock_on(&gpucc, "cx_ff", GPUCC_GX_GMU_CBCR, false);
+		(void)clock_on(&gpucc, "memnoc_gfx", GPUCC_MEMNOC_GFX_CBCR, false);
 		return true;
 	}
 	return measure_clocks();
@@ -980,7 +980,22 @@ step_first_words(void)
 		return false;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
-	if (gen7_gpu()) { for (uint32_t off=0; off<=0x10000; off+=0x1000) { char n[16]; snprintf(n,sizeof n,"gmu+%#x",off); get(&gmu,n,off); } return true; }
+	if (gen7_gpu()) {
+		/* Verified safe CX GMU offsets from Android msm_kgsl.ko gen7_11_0_gmu_registers
+		 * (relative to gmu 0x3d68000). Do NOT touch gmu+0x2000 (0x3d6a000 = GMUGX, off). */
+		static const struct { const char *name; uint32_t off; } regs[] = {
+			{ "gmu_1f400", 0x15000 }, { "gmu_1f401", 0x15004 }, { "gmu_1f40f", 0x1503c },
+			{ "gmu_1f800", 0x16000 }, { "gmu_1f801", 0x16004 }, { "gmu_1f802", 0x16008 },
+			{ "gmu_1f804", 0x16010 }, { "gmu_1f813", 0x1604c }, { "gmu_1f840", 0x16100 },
+			{ "gmu_1f888", 0x16220 }, { "gmu_1f8a0", 0x16280 },
+		};
+		for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+			printf("adreno: %u: -> %s (+%#x)\n", step, regs[i].name, regs[i].off);
+			sleep_ms(10);
+			get(&gmu, regs[i].name, regs[i].off);
+		}
+		return true;
+	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	get(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG);
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
@@ -1182,7 +1197,22 @@ step_gmu_memory(void)
 		return false;
 	}
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
-	if (gen7_gpu()) { for (uint32_t off=0; off<=0x10000; off+=0x1000) { char n[16]; snprintf(n,sizeof n,"gmu+%#x",off); get(&gmu,n,off); } return true; }
+	if (gen7_gpu()) {
+		/* Verified safe CX GMU offsets from Android msm_kgsl.ko gen7_11_0_gmu_registers
+		 * (relative to gmu 0x3d68000). Do NOT touch gmu+0x2000 (0x3d6a000 = GMUGX, off). */
+		static const struct { const char *name; uint32_t off; } regs[] = {
+			{ "gmu_1f400", 0x15000 }, { "gmu_1f401", 0x15004 }, { "gmu_1f40f", 0x1503c },
+			{ "gmu_1f800", 0x16000 }, { "gmu_1f801", 0x16004 }, { "gmu_1f802", 0x16008 },
+			{ "gmu_1f804", 0x16010 }, { "gmu_1f813", 0x1604c }, { "gmu_1f840", 0x16100 },
+			{ "gmu_1f888", 0x16220 }, { "gmu_1f8a0", 0x16280 },
+		};
+		for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+			printf("adreno: %u: -> %s (+%#x)\n", step, regs[i].name, regs[i].off);
+			sleep_ms(10);
+			get(&gmu, regs[i].name, regs[i].off);
+		}
+		return true;
+	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	for (int i = 0; i < 2; i++) {
 		was[i] = get(&gmu, "dtcm", GMU_DTCM + 4 * i);
