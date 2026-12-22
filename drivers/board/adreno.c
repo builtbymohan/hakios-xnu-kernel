@@ -3001,10 +3001,12 @@ step_core_commands(void)
 		return false;
 	}
 	announce("command the 3D core out of secure mode (it asks the zap shader), then to write a word into a page of ours");
-	ring_command(CP_SET_SECURE_MODE, 1);
-	ring(0);
-	if (!ring_run("leave secure mode")) {
-		return false;
+	if (!gen7_gpu()) {
+		ring_command(CP_SET_SECURE_MODE, 1);
+		ring(0);
+		if (!ring_run("leave secure mode")) {
+			return false;
+		}
 	}
 	ring_command(CP_MEM_WRITE, 3);
 	ring(CORE_SCRATCH_ADDRESS);
