@@ -694,9 +694,8 @@ step_clocks(void)
 	}
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
-	if (!gen7_gpu() &&
-	    (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||      /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {      /* 300 MHz / 2 */
+	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||      /* 300 MHz / 1.5 */
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {      /* 300 MHz / 2 */
 		return false;
 	}
 
@@ -2002,7 +2001,7 @@ step_gmu_start(void)
 			volatile uint32_t *hf = (volatile uint32_t *)block_uncached(&gmu_hfi);
 			if (lg) {
 				printf("adreno: %u: gmu_log raw:", step);
-				for (int k = 0; k < 16; k++) printf(" %x", lg[k]);
+				for (int k = 0; k < 32; k++) printf(" %x", lg[k]);
 				printf("\n");
 			}
 			if (hf) {
