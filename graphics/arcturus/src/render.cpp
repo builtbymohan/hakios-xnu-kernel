@@ -1226,7 +1226,11 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, CACHE_INVALIDATE);
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        if (isA7xx()) {
+            for (const RegWrite& w : kStaticStateA735) reg(stream, w.reg, w.value);
+        } else {
+            for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        }
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1246,7 +1250,16 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     // wrote at boot (darwin.adreno.c:2904) and Mesa never sets for this chip -- the switch is the bisect's
     if (o.ccuCntl) {
         stream.waitForIdle();
-        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        if (isA7xx()) {
+            // A7XX split RB_CCU_CNTL in two (fd6_emit_static_regs / fd6_emit_ccu_cntl, Mesa 25.0.7):
+            // RB_CCU_CNTL keeps GMEM_FAST_CLEAR_DISABLE (0x1u); RB_CCU_CNTL2 (0x88e5) holds cache offsets.
+            // FD735 has num_ccu=3, sysmem_per_ccu_depth_cache_size=256 KiB -> colorOffset=0xc0000.
+            constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
+            reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
+            reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: FULL/FULL, depth=0, color=0xc0000
+        } else {
+            reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        }
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
     // registers below, since it is the LRZ it flushes
@@ -1268,9 +1281,20 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET2, regXY(0, 0));
         reg(stream, REG_A6XX_SP_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
-        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binControlSysmem(o.binControlLrzFeedback));
-        reg(stream, REG_A6XX_RB_BIN_CONTROL, binControlSysmem(o.binControlLrzFeedback));
+        const uint32_t binCtl = isA7xx() ? (binControlSysmem(o.binControlLrzFeedback) & ~0x00c00000u)
+                                         : binControlSysmem(o.binControlLrzFeedback);
+        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binCtl);
+        reg(stream, REG_A6XX_RB_BIN_CONTROL, binCtl);
         reg(stream, REG_A6XX_RB_BIN_CONTROL2, 0);
+        if (isA7xx()) {
+            // tu6_sysmem_render_begin (tu_cmd_buffer.cc:2115-2126)
+            reg(stream, 0x00008812u, 0x3ffu);      // A7XX_RB_UNKNOWN_8812: all buffers in sysmem
+            reg(stream, 0x00008e06u, 0x02080000u); // A7XX_RB_UNKNOWN_8E06 (FD735 magic)
+            reg(stream, 0x00008007u, 0x0u);        // A7XX_GRAS_UNKNOWN_8007
+            reg(stream, 0x00008110u, 0x2u);        // A6XX_GRAS_UNKNOWN_8110
+            reg(stream, 0x00008e09u, 0x4u);        // A7XX_RB_UNKNOWN_8E09
+            reg(stream, 0x000088e4u, 0x0u);        // A7XX_RB_BLIT_CLEAR_MODE = CLEAR_MODE_SYSMEM (0)
+        }
     }
     if (o.marker) {
         command1(stream, CP_SET_MARKER, setMarker0(RM6_DIRECT_RENDER));
@@ -1752,6 +1776,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.waitForIdle();
         eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
         waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
+        if (isA7xx()) {
+            event(stream, PC_CCU_RESOLVE_TS);
+            event(stream, PC_CCU_INVALIDATE_COLOR);
+        }
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
@@ -1796,7 +1824,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.mrt) {
         for (uint32_t i = 0; i < numRt; i++) {
             const MrtWords& m = mrts[i];
-            regs(sMrt, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, i), {m.bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem});
+            // A7XX: compressed targets set LOSSLESSCOMPEN (bit 11) in RB_MRT_BUF_INFO (fd6_view.c:411 / ios-garnet)
+            const uint32_t bufInfo = m.bufInfo | ((isA7xx() && m.flagPitch != 0) ? (1u << 11) : 0u);
+            regs(sMrt, regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, i), {bufInfo, m.pitch, m.arrayPitch, m.baseLo, m.baseHi, m.baseGmem});
             reg(sMrt, regSpFsMrtReg(i), m.spFsMrtReg);
             regs(sMrt, regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, i), {m.flagLo, m.flagHi, m.flagPitch});
         }
@@ -1828,7 +1858,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.renderCntl) {
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
-        reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
+        if (isA7xx()) {
+            // A7XX RB_RENDER_CNTL has no CCUSINGLECACHELINESIZE or FLAG_MRTS (LOSSLESSCOMPEN is per-target);
+            // also clear A7XX_GRAS_SU_RENDER_CNTL (0x8116) to 0 (fd6 update_render_cntl / ios-garnet).
+            reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, 0u);
+            reg(sRenderCntl, 0x00008116u, 0u);
+        } else {
+            reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
+        }
     }
     // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
     // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
@@ -2058,9 +2095,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
             uint32_t w[1 + kMaxSamplerPrefetch];
             w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
+            if (isA7xx()) {
+                w[0] |= (0x1ffu << 6) | (0x1ffu << 16); // CONSTSLOTID(0x1ff) | CONSTSLOTID4COORD(0x1ff)
+            }
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
-                w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
+                if (isA7xx()) {
+                    w[1 + i] = (pf.src & 0x7fu) | ((pf.sampId & 0x7u) << 7) | ((pf.texId & 0x7u) << 10) |
+                               ((pf.dst & 0x3fu) << 13) | ((pf.wrmask & 0xfu) << 19) |
+                               ((pf.half != 0 ? 1u : 0u) << 23) | ((uint32_t(pf.cmd) & 0xfu) << 26);
+                } else {
+                    w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
+                }
             }
             sFsInputs.registers(REG_A6XX_SP_FS_PREFETCH_CNTL, w, 1 + fs.numSamplerPrefetch);
         }
@@ -2070,6 +2116,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
               hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], fs.fragCoordRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
               hlsqControl5Reg()});
         reg(sFsInputs, REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
+        if (isA7xx()) {
+            uint32_t sysvalRegs = 0;
+            for (uint32_t i = 0; i < IJ_COUNT; i++) {
+                if (validReg(ij[i])) sysvalRegs += (i == IJ_PERSP_CENTER_RHW) ? 1u : 2u;
+            }
+            if (validReg(fs.faceRegid)) sysvalRegs += 1u;
+            if (validReg(fs.sampleIdRegid)) sysvalRegs += 1u;
+            if (validReg(fs.sampleMaskInRegid)) sysvalRegs += 1u;
+            if (validReg(fs.fragCoordRegid)) sysvalRegs += 4u; // coord_regid + zwcoord_regid
+            reg(sFsInputs, 0x0000a9aeu, (sysvalRegs & 0xffu) | (1u << 8) | (1u << 9)); // A7XX_HLSQ_UNKNOWN_A9AE
+            reg(sFsInputs, 0x0000a9aau, 0u); // A7XX_HLSQ_FS_UNKNOWN_A9AA: consts_load_disable = false
+        }
         reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
         regs(sFsInputs, REG_A6XX_RB_RENDER_CONTROL0,
              {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
@@ -2135,7 +2193,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
         reg(stream, REG_A6XX_GRAS_SC_CNTL,
-            ordered         ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
+            isA7xx()        ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
+            : ordered       ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
             : orderedSysmem ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                             : grasScCntlSysmem());
         // primitive restart on for an indexed draw (Metal restarts at the all-ones index; tu6_draw_common's primitive_restart,
@@ -3217,7 +3276,8 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
             uint32_t runStart = 0, runLen = 0;
             for (uint32_t k = 0; k < h.count; k++) {
                 const uint32_t reg = h.reg + k, value = w[i + 1 + k];
-                const bool same = (regs.hold(reg, value) && reg != REG_A6XX_HLSQ_INVALIDATE_CMD) || (sameProgram && reg == REG_A6XX_HLSQ_INVALIDATE_CMD);
+                const bool isHlsqInv = (reg == REG_A6XX_HLSQ_INVALIDATE_CMD || reg == 0xab1fu);
+                const bool same = (regs.hold(reg, value) && !isHlsqInv) || (sameProgram && isHlsqInv);
                 if (!same) {
                     if (runLen == 0) runStart = k;
                     runLen++;

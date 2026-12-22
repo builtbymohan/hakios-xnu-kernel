@@ -190,7 +190,7 @@ bl_choose(void)
 
 /* ---- state ------------------------------------------------------------------------------------- */
 
-static volatile uint32_t user_level = 600;      /* the slider */
+static volatile uint32_t user_level = 350;      /* the slider (medium default) */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
@@ -274,17 +274,22 @@ dsi_reachable(bool may_enable)
 	found = rd(gcc + profile.gcc_disp_ahb_cbcr);
 	if (!(found & CBCR_ENABLE)) {
 		if (!may_enable) {
+			say("backlight: dcs: gcc_disp_ahb (%#x) = %#x (off, read-only)\n", profile.gcc_disp_ahb_cbcr, found);
 			return false;
 		}
 		wr(gcc + profile.gcc_disp_ahb_cbcr, found | CBCR_ENABLE);
 		delay(10000);
-		if (!(rd(gcc + profile.gcc_disp_ahb_cbcr) & CBCR_ENABLE)) {
+		uint32_t after = rd(gcc + profile.gcc_disp_ahb_cbcr);
+		if (!(after & CBCR_ENABLE)) {
+			say("backlight: dcs: gcc_disp_ahb (%#x) stayed %#x (was %#x)\n", profile.gcc_disp_ahb_cbcr, after, found);
 			wr(gcc + profile.gcc_disp_ahb_cbcr, found);
 			return false;
 		}
 	}
 	/* (read through the clock just made sure of: the display clock controller's registers need it) */
-	if (!(rd(dispcc + profile.dispcc_core_gdscr) & GDSC_POWER_ON)) {
+	uint32_t gdscr = rd(dispcc + profile.dispcc_core_gdscr);
+	if (!(gdscr & GDSC_POWER_ON)) {
+		say("backlight: dcs: dispcc_gdscr (%#x) = %#x (no GDSC_POWER_ON; gcc=%#x)\n", profile.dispcc_core_gdscr, gdscr, found);
 		if (!(found & CBCR_ENABLE)) {
 			wr(gcc + profile.gcc_disp_ahb_cbcr, found);
 		}
@@ -293,11 +298,14 @@ dsi_reachable(bool may_enable)
 	clock = rd(dispcc + profile.dispcc_ahb_cbcr);
 	if (clock & CBCR_OFF) {
 		if (!may_enable) {
+			say("backlight: dcs: dispcc_ahb (%#x) = %#x (off, read-only)\n", profile.dispcc_ahb_cbcr, clock);
 			return false;
 		}
 		wr(dispcc + profile.dispcc_ahb_cbcr, clock | CBCR_ENABLE);
 		delay(10000);
-		if (rd(dispcc + profile.dispcc_ahb_cbcr) & CBCR_OFF) {
+		uint32_t after = rd(dispcc + profile.dispcc_ahb_cbcr);
+		if (after & CBCR_OFF) {
+			say("backlight: dcs: dispcc_ahb (%#x) stayed %#x (was %#x, gdscr=%#x, gcc=%#x)\n", profile.dispcc_ahb_cbcr, after, clock, gdscr, found);
 			/* (both back as found: this one while GCC's still lets its register be written) */
 			wr(dispcc + profile.dispcc_ahb_cbcr, clock);
 			if (!(found & CBCR_ENABLE)) {
@@ -315,7 +323,7 @@ dcs_start(void)
 	uint32_t version, control;
 
 	gcc = ml_io_map(profile.gcc, 0x80000);
-	dispcc = ml_io_map(profile.dispcc, 0x4000);
+	dispcc = ml_io_map(profile.dispcc, 0x20000);
 	dsi = ml_io_map(profile.dsi, DSI_SIZE);
 	if (!dsi_reachable(mode >= 2)) {
 		say("backlight: dcs: the display block is off or its registers have no clock%s: nothing done\n",

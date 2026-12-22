@@ -1103,6 +1103,60 @@ DarwinGPUUserClient::says(uint64_t address, const char * which)
 			darwin_tl("DarwinGPU: %s at %#llx is %s's (pid %d): its buffer %u of %llu KB, %#llx into it%s; its submissions %u, the last %u\n",
 			    which, (unsigned long long) address, fName, fPid, i + 1, (unsigned long long) (b->size >> 10),
 			    (unsigned long long) (address - b->address), b->surface != NULL ? ", a surface's" : "", fSubmits, fLastFence);
+			uint64_t off = (address - b->address) & ~3ull;
+			IOMemoryMap * mp = b->memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+			if (mp != NULL) {
+				const uint32_t * w = (const uint32_t *)((const uint8_t *)mp->getVirtualAddress() + off);
+				uint32_t avail = (uint32_t)((b->size - off) / 4);
+				uint32_t cap = avail < 2048 ? avail : 2048;
+				uint32_t printed = 0;
+				darwin_tl("DarwinGPU:   dump %s off=%#llx avail=%u\n", which, (unsigned long long)off, avail);
+				for (uint32_t j = 0; j < cap && printed < 40; ) {
+					uint32_t hdr = w[j];
+					uint32_t kind = hdr >> 28;
+					if (kind == 4) {
+						uint32_t cnt = hdr & 0x7fu;
+						uint32_t rg = (hdr >> 8) & 0x3ffffu;
+						if (j + 1 + cnt > cap) break;
+						// Report 64-bit address regs that are zero (excluding unused MRT/PVT)
+						if (cnt == 2 && w[j + 1] == 0 && w[j + 2] == 0 &&
+						    (rg == 0xa010 || rg == 0xb302 || rg == 0xb180 || rg == 0xab1e ||
+						     rg == 0xa9e6 || rg == 0xa9e8 || rg == 0x9e70 || rg == 0x8874 || rg == 0x8884)) {
+							darwin_tl("DarwinGPU:   [%u] ZERO reg %#x (cnt=2)\n", j, rg);
+							printed++;
+						}
+						j += 1 + cnt;
+					} else if (kind == 7) {
+						uint32_t cnt = hdr & 0x3fffu;
+						uint32_t op = (hdr >> 16) & 0x7fu;
+						if (j + 1 + cnt > cap) break;
+						if (op == 0x32 || op == 0x34 || op == 0x36 || op == 0x3f || op == 0x75 || op == 0x3c || op == 0x46 || op == 0x43) {
+							uint32_t p0 = cnt > 0 ? w[j + 1] : 0;
+							uint32_t p1 = cnt > 1 ? w[j + 2] : 0;
+							uint32_t p2 = cnt > 2 ? w[j + 3] : 0;
+							uint32_t p3 = cnt > 3 ? w[j + 4] : 0;
+							bool interesting = (op == 0x3f || op == 0x75 || op == 0x3c || op == 0x43);
+							if ((op == 0x32 || op == 0x34 || op == 0x36) && cnt >= 3) {
+								// SS6_INDIRECT is (p0 >> 16) & 3 == 2 (or != 0)
+								if (((p0 >> 16) & 3u) != 0 && p1 == 0 && p2 == 0) interesting = true;
+							}
+							if (op == 0x46 && cnt == 4 && p1 == 0 && p2 == 0) interesting = true;
+							if (interesting) {
+								darwin_tl("DarwinGPU:   [%u] pkt7 op=%#x cnt=%u: %08x %08x %08x %08x\n",
+								    j, op, cnt, p0, p1, p2, p3);
+								printed++;
+							}
+						}
+						j += 1 + cnt;
+					} else {
+						darwin_tl("DarwinGPU:   [%u] STOP hdr=%08x\n", j, hdr);
+						break;
+					}
+				}
+				mp->release();
+			} else {
+				darwin_tl("DarwinGPU:   map() failed for %s\n", which);
+			}
 			return true;
 		}
 	}

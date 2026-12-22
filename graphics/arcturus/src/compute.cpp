@@ -510,7 +510,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (o.hlsqCopies) {
         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
     }
-    {
+    if (a6xx::isA7xx()) {
+        // cs_program_emit's A7XX branch (fd6_compute.cc:131-152, Mesa 25.0.7 / ios-garnet)
+        reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, 0u);  // remapped to 0xa9c6
+        reg(stream, REG_A6XX_SP_CS_CNTL_0, csCntl0(k.workGroupIdRegid, k.localIdRegid));
+        reg(stream, REG_A6XX_SP_CS_CNTL_1, kRegidNone | (uint32_t(threadsize) << 8));
+        reg(stream, 0xa9beu, 0u);                  // SP_CS_UNKNOWN_A9BE
+    } else {
         uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
         if (o.hlsqCopies) {
@@ -603,6 +609,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         stream.registers(REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
         uint32_t ones[3] = {1, 1, 1};
         stream.registers(REG_A6XX_HLSQ_CS_KERNEL_GROUP_X, ones, 3);
+    }
+    if (a6xx::isA7xx()) {
+        // cs_program_emit_local_size's A7XX registers (fd6_compute.cc:39-63 / ios-garnet)
+        const uint32_t tileH = (local[1] % 8 == 0) ? 3u : (local[1] % 4 == 0) ? 5u : (local[1] % 2 == 0) ? 9u : 17u;
+        reg(stream, 0xa9dbu, kRegidNone | (uint32_t(threadsize) << 9) | (1u << 11) | (4u << 20) | (tileH << 26));
+        reg(stream, 0xa9dfu, ((local[0] - 1) << 2) | ((local[1] - 1) << 12) | ((local[2] - 1) << 22));
     }
     // A program longer than the instruction cache is fetched from memory as it runs, and that fetch is bounds-checked
     // against SP_FS_INSTRLEN of the other register context instead of SP_CS_INSTRLEN (Mesa issue 5892, MR 19023: "affects

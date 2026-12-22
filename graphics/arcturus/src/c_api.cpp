@@ -272,7 +272,7 @@ void arcturus_engine_draw_group_stats(uint64_t built[8], uint64_t words[8], uint
 
 // Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
 // word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
-bool arcturus_engine_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId; }
+bool arcturus_engine_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId || chip == a6xx::kChipIdA735; }
 [[maybe_unused]] static bool chipKnown(uint32_t chip) { return arcturus_engine_chip_known(chip); }
 
 static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
@@ -343,12 +343,13 @@ arcturus_engine_device* arcturus_engine_open(void) {
     arcturus_engine_device* d = deviceOn(std::move(t));
     if (!chipKnown(d->gpu->chipId())) {
         char text[160];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x (a6xx.hpp), another's would hang it",
-                 d->gpu->chipId(), a6xx::kChipId);
+        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x or %#x (a6xx.hpp), another's would hang it",
+                 d->gpu->chipId(), a6xx::kChipId, a6xx::kChipIdA735);
         failed(text);
         delete d;
         return nullptr;
     }
+    a6xx::setActiveChipId(d->gpu->chipId());
     bootProgressFrom(d->gpu->transport());
     d->gpu->setPoolEnabled(true);
     return d;

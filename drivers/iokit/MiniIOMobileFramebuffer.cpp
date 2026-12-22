@@ -2726,6 +2726,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 			drawLayer(s, src, dst);
+			{
+				static uint32_t sPixCount = 0;
+				uint32_t n = sPixCount++;
+				if ((n < 3 || n % 150 == 0) && s->info.width > 10 && s->info.height > 10) {
+					const uint8_t * p = (const uint8_t *)s->pixels();
+					if (p != NULL) {
+						uint32_t mid = (s->info.height / 2) * s->info.bytesPerRow + (s->info.width / 2) * 4;
+						uint32_t bot = (s->info.height - 2) * s->info.bytesPerRow + (s->info.width / 2) * 4;
+						IOLog("MiniIOMobileFramebuffer: px[%u] surf=%u %ux%u: tl=%02x%02x%02x%02x mid=%02x%02x%02x%02x bot=%02x%02x%02x%02x\n",
+						    n, s->sid, s->info.width, s->info.height,
+						    p[0], p[1], p[2], p[3],
+						    p[mid], p[mid + 1], p[mid + 2], p[mid + 3],
+						    p[bot], p[bot + 1], p[bot + 2], p[bot + 3]);
+					}
+				}
+			}
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*
 			 * Every layer above goes over this one by its alpha (premultiplied), as the display's planes do: the window

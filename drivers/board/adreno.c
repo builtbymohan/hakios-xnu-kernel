@@ -4015,7 +4015,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (count > RING_WORDS / 4) {
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
-	wanted = 26 + 4 * count;
+	wanted = 56 + 4 * count;
 
 	/*
 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
@@ -4041,26 +4041,62 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		gpu_fence = 1;
 	}
 	ring_time(gpu_fence, 0);
-	ring_command(CP_EVENT_WRITE, 1);
-	ring(EVENT_INVALIDATE_DEPTH);
-	ring_command(CP_EVENT_WRITE, 1);
-	ring(EVENT_INVALIDATE_COLOR);
+	if (gen7_gpu()) {
+		/* A7XX (freedreno_gpu_event.h): clean before invalidating CCU */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(33u);                      /* CCU_CLEAN_COLOR */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(32u);                      /* CCU_CLEAN_DEPTH */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_COLOR);   /* CCU_INVALIDATE_COLOR (25) */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_DEPTH);   /* CCU_INVALIDATE_DEPTH (24) */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(51u);                      /* CACHE_INVALIDATE7 */
+	} else {
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_DEPTH);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(EVENT_INVALIDATE_COLOR);
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		ring_command(CP_INDIRECT_BUFFER, 3);
 		ring((uint32_t)addresses[i]);
 		ring((uint32_t)(addresses[i] >> 32));
 		ring(words[i]);
 	}
-	if (gpu_exact) {
+	if (gpu_fence <= 10) {
+		printf("adreno: submit #%u: %u IBs, ib0=%#llx (%u w)\n", gpu_fence, count,
+		    count ? (unsigned long long)addresses[0] : 0ull, count ? words[0] : 0u);
+	}
+	if (gpu_exact || gen7_gpu()) {
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
 	ring_time(gpu_fence, 1);
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
-	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
-	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
-	ring(0);
-	ring(gpu_fence);
+	if (gen7_gpu()) {
+		/* A7XX: clean CCU color/depth, blit cache, and UCHE before signaling fence */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(33u);                      /* CCU_CLEAN_COLOR */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(32u);                      /* CCU_CLEAN_DEPTH */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(26u);                      /* CCU_RESOLVE_CLEAN */
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(49u);                      /* CACHE_CLEAN */
+		ring_command(CP_WAIT_FOR_IDLE, 0);
+		ring_command(0x12u, 0);         /* CP_WAIT_MEM_WRITES */
+		ring_command(CP_MEM_WRITE, 3);
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+	} else {
+		ring_command(CP_EVENT_WRITE, 4);
+		ring(EVENT_CACHE_FLUSH);
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+	}
 	ring_send();
 	return gpu_fence;
 }

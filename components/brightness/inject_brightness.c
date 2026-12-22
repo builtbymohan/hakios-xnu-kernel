@@ -37,9 +37,14 @@
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
 
-/* the two classes: client (any process) and server (backboardd) */
-enum { CLIENT, SERVER, CLASSES };
-static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "BrightnessSystem" };
+/* the four classes: client/server and their Internal counterparts (Control Center uses Internal in iOS 27) */
+enum { CLIENT, SERVER, CLIENT_INT, SERVER_INT, CLASSES };
+static const char *const class_names[CLASSES] = {
+	"BrightnessSystemClient",
+	"BrightnessSystem",
+	"BrightnessSystemClientInternal",
+	"BrightnessSystemInternal",
+};
 static set_fn original_set[CLASSES];
 static copy_fn original_copy[CLASSES];
 static bool trace;
@@ -102,6 +107,15 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	}
 	if (number_of(value, &number)) {
 		snprintf(line, sizeof(line), "darwin-brightness: %s: %s %s %s = %g\n", process, class_names[which], what, k, number);
+	} else if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef dict = (CFDictionaryRef)value;
+		CFStringRef desc = CFCopyDescription(dict);
+		char dbuf[160] = "{?}";
+		if (desc != NULL) {
+			CFStringGetCString(desc, dbuf, sizeof(dbuf), kCFStringEncodingUTF8);
+			CFRelease(desc);
+		}
+		snprintf(line, sizeof(line), "darwin-brightness: %s: %s %s %s = dict %s\n", process, class_names[which], what, k, dbuf);
 	} else {
 		snprintf(line, sizeof(line), "darwin-brightness: %s: %s %s %s%s\n", process, class_names[which], what, k,
 		    value != NULL ? " (not a number)" : "");
@@ -115,10 +129,26 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
-	if (!number_of(value, &number)) {
-		return;
-	}
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
+		if (!number_of(value, &number)) {
+			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+				CFDictionaryRef dict = (CFDictionaryRef)value;
+				static const CFStringRef keys[] = { CFSTR("Brightness"), CFSTR("DisplayBrightness"), CFSTR("Value") };
+				bool found = false;
+				for (size_t i = 0; i < 3; i++) {
+					CFTypeRef inner = CFDictionaryGetValue(dict, keys[i]);
+					if (number_of(inner, &number)) {
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					return;
+				}
+			} else {
+				return;
+			}
+		}
 		/*
 		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
 		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
@@ -129,6 +159,9 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
 		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+		if (!number_of(value, &number)) {
+			return;
+		}
 		write_value("hw.backlight.auto", number != 0.0);
 	}
 }
@@ -184,10 +217,14 @@ copy_property(int which, id self, SEL selector, id key)
 
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }
 static signed char server_set(id s, SEL c, id v, id k) { return set_property(SERVER, s, c, v, k); }
+static signed char client_int_set(id s, SEL c, id v, id k) { return set_property(CLIENT_INT, s, c, v, k); }
+static signed char server_int_set(id s, SEL c, id v, id k) { return set_property(SERVER_INT, s, c, v, k); }
 static id client_copy(id s, SEL c, id k) { return copy_property(CLIENT, s, c, k); }
 static id server_copy(id s, SEL c, id k) { return copy_property(SERVER, s, c, k); }
-static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set };
-static const IMP copy_imps[CLASSES] = { (IMP)client_copy, (IMP)server_copy };
+static id client_int_copy(id s, SEL c, id k) { return copy_property(CLIENT_INT, s, c, k); }
+static id server_int_copy(id s, SEL c, id k) { return copy_property(SERVER_INT, s, c, k); }
+static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set, (IMP)client_int_set, (IMP)server_int_set };
+static const IMP copy_imps[CLASSES] = { (IMP)client_copy, (IMP)server_copy, (IMP)client_int_copy, (IMP)server_int_copy };
 
 /* a method's type encoding without the offsets ("B32@0:8@16@24" -> "B@:@@") */
 static bool
@@ -224,13 +261,27 @@ hook(int which)
 	__atomic_store_n(&looked[which], true, __ATOMIC_RELEASE);
 	if (set != NULL && types_of(set, set_types, sizeof(set_types)) &&
 	    (strcmp(set_types, "B@:@@") == 0 || strcmp(set_types, "c@:@@") == 0)) {
-		/* (the original kept before ours is in: another thread may call it the moment it is) */
-		original_set[which] = (set_fn)method_getImplementation(set);
-		method_setImplementation(set, set_imps[which]);
+		IMP cur = method_getImplementation(set);
+		bool already = false;
+		for (int i = 0; i < CLASSES; i++) {
+			if (cur == set_imps[i]) already = true;
+		}
+		if (!already) {
+			/* (the original kept before ours is in: another thread may call it the moment it is) */
+			original_set[which] = (set_fn)cur;
+			method_setImplementation(set, set_imps[which]);
+		}
 	}
 	if (copy != NULL && types_of(copy, copy_types, sizeof(copy_types)) && strcmp(copy_types, "@@:@") == 0) {
-		original_copy[which] = (copy_fn)method_getImplementation(copy);
-		method_setImplementation(copy, copy_imps[which]);
+		IMP cur = method_getImplementation(copy);
+		bool already = false;
+		for (int i = 0; i < CLASSES; i++) {
+			if (cur == copy_imps[i]) already = true;
+		}
+		if (!already) {
+			original_copy[which] = (copy_fn)cur;
+			method_setImplementation(copy, copy_imps[which]);
+		}
 	}
 	snprintf(line, sizeof(line), "darwin-brightness: %s: %s: setProperty:forKey: %s (%s), copyPropertyForKey: %s (%s)\n",
 	    process, class_names[which], original_set[which] ? "ours" : "LEFT ALONE", set_types,

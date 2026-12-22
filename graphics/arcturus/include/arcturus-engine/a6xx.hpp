@@ -28,6 +28,10 @@ namespace arcturus::engine::a6xx {
 // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
 
 inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+inline constexpr uint32_t kChipIdA735 = 0x43030b00;         // not-in-headers: freedreno_devices.py GPUId(chip_id=0x43030B00, "FD735")
+uint32_t activeChipId();
+void setActiveChipId(uint32_t chip);
+bool isA7xx();
 inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
 // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
@@ -1721,6 +1725,93 @@ inline constexpr RegWrite kStaticStateAfterDrawState[] = {
     {REG_A6XX_RB_LRZ_CNTL, 0},
 };
 // after the 32 VFD_FETCH sizes and the two border color addresses; RB_ALPHA_CONTROL is turnip's (tu_cmd_buffer.cc:1457)
+// FD735 (0x43030B00, a7xx_gen2) static state from Mesa 25.0.7 freedreno_devices.py magic_regs + raw_magic_regs
+inline constexpr RegWrite kStaticStateA735[] = {
+    {REG_A6XX_RB_DBG_ECO_CNTL, 0x00000001},
+    {REG_A6XX_SP_FLOAT_CNTL, 0},
+    {REG_A6XX_SP_DBG_ECO_CNTL, 0x10000000},
+    {REG_A6XX_SP_PERFCTR_ENABLE, spPerfctrEnableAll()},
+    {REG_A6XX_TPL1_DBG_ECO_CNTL, 0x11100000},
+    {0x0000b602, 0x00040724},                                // REG_A6XX_TPL1_DBG_ECO_CNTL1
+    {REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000000},
+    {REG_A6XX_GRAS_DBG_ECO_CNTL, 0x00004800},
+    {REG_A6XX_SP_CHICKEN_BITS, 0x10001400},
+    {REG_A6XX_SP_IBO_COUNT, 0},
+    {REG_A6XX_SP_UNKNOWN_B182, 0},
+    {0x00000e17, 0x00000000},                                // REG_A6XX_UCHE_CACHE_WAYS
+    {REG_A6XX_UCHE_UNKNOWN_0E12, 0x00000000},
+    {REG_A6XX_UCHE_CLIENT_PF, 0x00000084},
+    {REG_A6XX_RB_UNKNOWN_8E01, 0x00000000},
+    {0x00008e06, 0x02080000},                                // REG_A7XX_RB_UNKNOWN_8E06
+    {REG_A6XX_SP_UNKNOWN_A9A8, 0},
+    {REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL)},
+    {REG_A6XX_VFD_ADD_OFFSET, A6XX_VFD_ADD_OFFSET_VERTEX},
+    {REG_A6XX_RB_UNKNOWN_8811, 0x10},
+    {REG_A6XX_PC_MODE_CNTL, 0x0000001f},
+    {0x00009e00, 0x00100000},                                // REG_A6XX_PC_DBG_ECO_CNTL
+    {REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, 0},
+    {REG_A6XX_GRAS_SAMPLE_CNTL, 0},
+    {REG_A6XX_GRAS_UNKNOWN_8110, 0x2},
+    {REG_A6XX_RB_UNKNOWN_8818, 0},
+    {REG_A6XX_RB_UNKNOWN_8819, 0},
+    {REG_A6XX_RB_UNKNOWN_881A, 0},
+    {REG_A6XX_RB_UNKNOWN_881B, 0},
+    {REG_A6XX_RB_UNKNOWN_881C, 0},
+    {REG_A6XX_RB_UNKNOWN_881D, 0},
+    {REG_A6XX_RB_UNKNOWN_881E, 0},
+    {REG_A6XX_RB_UNKNOWN_88F0, 0},
+    {REG_A6XX_VPC_POINT_COORD_INVERT, 0},
+    {REG_A6XX_VPC_UNKNOWN_9300, 0},
+    {REG_A6XX_VPC_SO_DISABLE, A6XX_VPC_SO_DISABLE_DISABLE},
+    {REG_A6XX_PC_RASTER_CNTL, 0},
+    {REG_A6XX_PC_MULTIVIEW_CNTL, 0},
+    {REG_A6XX_SP_UNKNOWN_B183, 0},
+    {REG_A6XX_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0},
+    {REG_A6XX_GRAS_VS_LAYER_CNTL, 0},
+    {REG_A6XX_GRAS_SC_CNTL, grasScCntl()},
+    {REG_A6XX_GRAS_UNKNOWN_80AF, 0},
+    {REG_A6XX_VPC_UNKNOWN_9602, 0},
+    {REG_A6XX_PC_UNKNOWN_9E72, 0},
+    {REG_A6XX_SP_TP_MODE_CNTL, spTpModeCntl()},
+    {REG_A6XX_HLSQ_CONTROL_5_REG, hlsqControl5Reg()},
+    {REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_RENDER_MODE(RENDERING_PASS)},
+    {REG_A6XX_VFD_MULTIVIEW_CNTL, 0},
+    // FD735 raw_magic_regs (freedreno_devices.py)
+    {0x0000ae08, 0x00000400},
+    {0x0000ae09, 0x00430800},
+    {0x0000ae0a, 0x00000000},
+    {0x00000e10, 0x00000000},
+    {0x00000e11, 0x00000000},
+    {0x0000ae6c, 0x00000000},
+    {0x00009e24, 0x01585600},
+    {0x0000a600, 0x00008000},
+    {0x0000ae06, 0x00000000},
+    {0x0000ae6a, 0x00000000},
+    {0x0000ae6b, 0x00000080},
+    {0x0000ae73, 0x00000000},
+    {0x0000ab02, 0x00000000},
+    {0x0000ab01, 0x00000000},
+    {0x0000ab22, 0x00000000},
+    {0x0000b310, 0x00000000},
+    {0x00008120, 0x09510840},
+    {0x00008121, 0x00000a62},
+    {0x00008009, 0x00000000},
+    {0x0000800a, 0x00000000},
+    {0x0000800b, 0x00000000},
+    {0x0000800c, 0x00000000},
+    {0x00000ce2, 0x00000000},
+    {0x00000ce3, 0x00000000},
+    {0x00000ce4, 0x00000000},
+    {0x00000ce5, 0x00000000},
+    {0x00000ce6, 0x00000000},
+    {0x00000ce7, 0x00000000},
+    {0x000080a7, 0x00000000},
+    {0x00008e79, 0x00000000},
+    {0x00008899, 0x00000000},
+    {0x000088f5, 0x00000000},
+    {0x00008c34, 0x00000000},
+    {0x00008008, 0x00000000},
+};
 inline constexpr RegWrite kStaticStateTail[] = {
     {REG_A6XX_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0},
     {REG_A6XX_RB_ALPHA_CONTROL, 0},

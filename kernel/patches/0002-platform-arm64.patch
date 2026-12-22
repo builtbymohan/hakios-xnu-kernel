@@ -2118,7 +2118,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +	}
 +	darwin_bar_drawn = fill;
 +	for (uint32_t y = 0; y < height; y++) {
-+		uint32_t *row = (uint32_t *)(vinfo.v_baseaddr + (vm_offset_t)(darwin_bar_y + y) * vinfo.v_rowbytes) + x0;
++		volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr + (vm_offset_t)(darwin_bar_y + y) * vinfo.v_rowbytes) + x0;
 +
 +		for (uint32_t x = 0; x < width; x++) {
 +			row[x] = x < fill ? 0x00ece8d2 : 0x002e311d;
