@@ -1656,7 +1656,7 @@ zap_header(uint64_t *phys)
 		    header[2], header[3], segments);
 		return false;
 	}
-	memcpy(&hashes, header + 52 + 32 + 16, sizeof(hashes));
+	memcpy(&hashes, header + 52 + (gen7_gpu() && segments >= 3 ? 64 : 32) + 16, sizeof(hashes));
 	printf("adreno: %u: an ELF header of %u segments, %u bytes with its table, then %llu bytes; by the table, %u of hashes\n",
 	    step, segments, 52 + 32 * segments, size - (52 + 32 * segments), hashes);
 	if (52 + 32 * segments + (uint64_t)hashes != size) {
@@ -2734,7 +2734,7 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY              (gen7_gpu() ? 0x9899a000ull : 0x8b71a000ull)
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
@@ -3001,12 +3001,10 @@ step_core_commands(void)
 		return false;
 	}
 	announce("command the 3D core out of secure mode (it asks the zap shader), then to write a word into a page of ours");
-	if (!gen7_gpu()) {
-		ring_command(CP_SET_SECURE_MODE, 1);
-		ring(0);
-		if (!ring_run("leave secure mode")) {
-			return false;
-		}
+	ring_command(CP_SET_SECURE_MODE, 1);
+	ring(0);
+	if (!ring_run("leave secure mode")) {
+		return false;
 	}
 	ring_command(CP_MEM_WRITE, 3);
 	ring(CORE_SCRATCH_ADDRESS);
