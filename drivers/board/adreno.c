@@ -1963,7 +1963,7 @@ step_gmu_start(void)
 		put(&gmu, "general_11 (log base)", GMU_WORD(0x51d0), GMU_LOG_ADDRESS);
 		put(&gmu, "general_8 (log hdr)", GMU_WORD(0x51cd), GMU_LOG_ADDRESS | (GMU_LOG_SIZE / 4096 - 1));
 		put(&gmu, "general_9", GMU_WORD(0x51ce), 0);
-		put(&gmu, "general_10", GMU_WORD(0x51cf), 0);
+		put(&gmu, "general_10 (core rev)", GMU_WORD(0x51cf), 0x070b0000u); /* adreno_gpu_core_gen7_11_0[0] << 8 */
 	} else {
 		put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
 		put(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR, GMU_CHIP);
@@ -1986,9 +1986,21 @@ step_gmu_start(void)
 	}
 	gmu_runs = true;
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 0);
-	for (int i = 0; i < 5000 && (result & GMU_STARTED_MASK) != GMU_STARTED && !(result & GMU_FAILED); i++) {
-		sleep_us(100);
-		result = rd(gmu.base + GMU_CM3_FW_INIT_RESULT);
+	if (gen7_gpu()) {
+		uint32_t last = 0;
+		for (int i = 0; i < 1000 && (result & GMU_STARTED_MASK) != GMU_STARTED; i++) {
+			sleep_us(100);
+			result = rd(gmu.base + GMU_CM3_FW_INIT_RESULT);
+			if (result != last) {
+				printf("adreno: %u: fw_init_result @ %d us = %#x\n", step, (i + 1) * 100, result);
+				last = result;
+			}
+		}
+	} else {
+		for (int i = 0; i < 5000 && (result & GMU_STARTED_MASK) != GMU_STARTED && !(result & GMU_FAILED); i++) {
+			sleep_us(100);
+			result = rd(gmu.base + GMU_CM3_FW_INIT_RESULT);
+		}
 	}
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
 	get(&gmu, "gmu2host_intr_info", GMU_GMU2HOST_INTR_INFO);
