@@ -2726,7 +2726,24 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
+    if (isA7xx()) {
+        // Mesa 25.0.7 fd7_emit_static_binning_regs + fd6_emit_ccu_cntl(gmem=true):
+        // keep A7XX_RB_CCU_CNTL at GMEM_FAST_CLEAR_DISABLE (0x1u), switch RB_BLIT_CLEAR_MODE to CLEAR_MODE_GMEM (1),
+        // and clear sysmem-only RB_UNKNOWN_8812 / 8E06 / 8007 (sysmem set 8812=0x3ff, 8E06=0x02080000, CLEAR_MODE=0).
+        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u);
+        // FD735: 1536 KiB GMEM, num_ccu=3, sysmem_per_ccu_color_cache_size=64 KiB, gmem_ccu_color_cache_fraction=EIGHTH (3).
+        // colorOffset = 0x180000 - (3 * 0x10000 / 8) = 0x17a000 (depth cache at 0, FULL).
+        constexpr uint32_t kA735GmemColorOffset = (1536u * 1024u) - (3u * 64u * 1024u / 8u);
+        reg(stream, 0x000088e5u, (3u << 21) | (((kA735GmemColorOffset & 0x1fffffu) >> 12) << 23));
+        reg(stream, 0x00008812u, 0x0u);
+        reg(stream, 0x00008e06u, 0x0u);
+        reg(stream, 0x00008007u, 0x0u);
+        reg(stream, 0x00008110u, 0x2u);
+        reg(stream, 0x00008e09u, 0x4u);
+        reg(stream, 0x000088e4u, 0x1u); // CLEAR_MODE_GMEM
+    } else {
+        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
+    }
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -2765,7 +2782,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         event(stream, BLIT);
     };
     auto blit = [&](uint32_t i, a6xx_blit_event_type type, bool resolving = false) { blitInto(stream, i, type, resolving); };
-    const uint32_t bin = binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
+    const uint32_t bin = isA7xx() ? (binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH) & ~0x00c00000u)
+                                  : binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
     // The pipes: as fd's gmem layout groups bins (freedreno_gmem.c: tpp_y up by 2 until the rows fit the pipes, then
     // tpp_x up by 1), and each tile's place in its pipe the order the tiles are drawn in
     uint32_t tppX = 1, tppY = 1;

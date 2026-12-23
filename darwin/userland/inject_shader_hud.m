@@ -2,7 +2,7 @@
  * Native iOS 27-style interactive "Arcturus Shader Cache" sheet in SpringBoard.
  * Waits for the user to tap "Start" before triggering real stage/fold preloading in backboardd
  * via /private/var/tmp/arcturus_warmup.go, while passing all touches/swipes outside buttons through.
- * Disable via boot-arg arcturus_hud=0.
+ * Dialog off by default: warmup compiles automatically at boot. Enable via boot-arg arcturus_hud=1.
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -32,7 +32,8 @@ hud_disabled(void)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "arcturus_hud=0") != NULL) {
+	/* Default: no dialog, compile/warm automatically. Opt in with arcturus_hud=1. */
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "arcturus_hud=1") == NULL) {
 		return YES;
 	}
 	if (access(kWarmupDonePath, F_OK) == 0) return YES;

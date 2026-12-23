@@ -3473,6 +3473,7 @@ static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does n
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
+uint32_t gpu_call_log;                  /* boot-arg gpulog=1: GPUCALL JSON lines, success/fail + reason (GPU-TESTING.md) */
 extern void darwin_tl(const char *format, ...) __printflike(1, 2);
 static struct {
 	uint64_t start, size;
@@ -4013,6 +4014,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	uint32_t wanted, room = 0;
 
 	if (count > RING_WORDS / 4) {
+		if (gpu_call_log) printf("GPUCALL {\"v\":1,\"ok\":false,\"cmd\":\"submit\",\"reason\":\"ib_count_too_large\",\"ibs\":%u}\n", count);
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
 	wanted = 56 + 4 * count;
@@ -4023,6 +4025,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	 * submission that looked before taking the lock -- BoardGPU.cpp's externalMethod -- is turned away here.)
 	 */
 	if (!gpu_kept || !gx_on("a submission")) {
+		if (gpu_call_log) printf("GPUCALL {\"v\":1,\"ok\":false,\"cmd\":\"submit\",\"reason\":\"%s\",\"ibs\":%u}\n", gpu_kept ? "gx_lost" : "gpu_not_kept", count);
 		return 0;
 	}
 
@@ -4034,6 +4037,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		sleep_us(100);
 	}
 	if (room < wanted) {
+		if (gpu_call_log) printf("GPUCALL {\"v\":1,\"ok\":false,\"cmd\":\"submit\",\"reason\":\"ring_full\",\"ibs\":%u,\"room\":%u,\"wanted\":%u,\"last_fence\":%u,\"done_fence\":%u}\n", count, room, wanted, gpu_fence, *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT));
 		return 0;
 	}
 	gpu_times();
@@ -4822,6 +4826,7 @@ darwin_adreno_init(void)
 			to_memory(core_scratch.memory, 4096);
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
+			PE_parse_boot_argn("gpulog", &gpu_call_log, sizeof(gpu_call_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));

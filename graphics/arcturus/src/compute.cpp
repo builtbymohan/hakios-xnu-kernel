@@ -480,10 +480,17 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     if (o.invalidateCmd) {
         // whatever state loads are still queued for any stage are dropped before the new program's
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
-            A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        if (a6xx::isA7xx()) {
+            // A7XX HLSQ_INVALIDATE_CMD (0xab1f): bits 0..7 (VS..CS_STATE, CS_IBO, GFX_IBO),
+            // bits 9..16 (8-bit CS_BINDLESS), bits 17..24 (8-bit GFX_BINDLESS) = 0x01fffeff.
+            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, 0x01fffeffu);
+            stream.waitForIdle();
+        } else {
+            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
+                A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                    A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
+                    A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        }
     }
     reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
     {
@@ -537,6 +544,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         uint32_t v[4] = {0, 0, 0, 0};   // SP_CS_PVT_MEM_PARAM, _ADDR lo, hi, _SIZE: no private memory
         stream.registers(REG_A6XX_SP_CS_PVT_MEM_PARAM, v, 4);
         reg(stream, REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET, 0);
+    }
+    if (o.invalidate) {
+        // The descriptor table is a reused slab at the same GPU address each dispatch: the CPU rewrote its IBO
+        // descriptors, so the caches must forget the previous dispatch's table before CP_LOAD_STATE6 reads it,
+        // or a new SSBO buffer is silently written through the old descriptor (gputest compute_buffer, 2026-12-23).
+        event(stream, CACHE_INVALIDATE);
+        if (a6xx::isA7xx()) stream.waitForIdle();
     }
     loadIndirect(stream, ST6_SHADER, 0, std::min({k.instrlen, kInstrCacheSize, o.preloadCap != 0 ? o.preloadCap : kInstrCacheSize}), program);
     if (immUnits != 0) {
@@ -736,16 +750,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     closePass(true);   // a dispatch reads what the draws before it wrote: their pass's tail first
     stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
     stream_.packet(pm4::kNop, nullptr, 0);   // (a marker between encoders in the stream, for whoever reads it back)
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = pm4::decode(w[i]);
-        // the encoder's packets are copied whole; Stream has no append, and the header is re-read only to find each end
-        if (h.kind == pm4::Header::kRegisters) {
-            stream_.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            stream_.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    stream_.appendWords(w);   // already A7XX-mapped when encoded into `added` — do not double-remap
     stampEnd();
     for (const Binding& bb : bindings.buffers) {
         if (bb.buffer != nullptr) {

@@ -67,6 +67,7 @@ bool darwin_gpu_unmap(uint64_t address, uint64_t size);
 void darwin_gpu_to_memory(void * start, uint64_t size);
 uint32_t darwin_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
 extern uint32_t gpu_log;
+extern uint32_t gpu_call_log;
 bool darwin_gpu_done(uint32_t fence);
 uint32_t darwin_gpu_last(void);
 void darwin_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -2261,6 +2262,14 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		if (!gGPUReported) {
 			request->fence = darwin_gpu_submit(addresses, words, count);
 		}
+	}
+	if (gpu_call_log) {
+		uint32_t all_words = 0; uint64_t all_bytes = 0;
+		for (uint32_t i = 0; i < count; i++) all_words += words[i];
+		for (uint32_t i = 0; i < request->nr_bos; i++) { struct gpu_buffer * b = buffer(bos[i].handle); if (b) all_bytes += b->size; }
+		darwin_tl("GPUCALL {\"v\":1,\"ok\":%s,\"pid\":%d,\"proc\":\"%s\",\"cmd\":\"submit\",\"fence\":%u,\"ibs\":%u,\"words\":%u,\"bos\":%u,\"bytes\":%llu%s}\n",
+		    request->fence ? "true" : "false", fPid, fName, request->fence, count, all_words, request->nr_bos,
+		    (unsigned long long) all_bytes, request->fence ? "" : ",\"reason\":\"submit_refused\"");
 	}
 	gpuOwnerNote(request->fence, fPid);
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
