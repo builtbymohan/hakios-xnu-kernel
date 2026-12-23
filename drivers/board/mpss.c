@@ -1102,9 +1102,14 @@ step_survey(void)
 
 #define MPSS_MEMORY_DEFAULT     0x8b800000u   /* dt: reserved-memory mpss@..., memory-region of qcom,mss */
 static uint32_t mpss_memory = MPSS_MEMORY_DEFAULT;
-#define MPSS_MEMORY_SIZE        0x0f600000u
+#define MPSS_MEMORY_SIZE_DEFAULT 0x0f600000u
+static uint32_t mpss_memory_size = MPSS_MEMORY_SIZE_DEFAULT;
+#define MPSS_MEMORY_SIZE        mpss_memory_size
 #define PAS_MPSS_DEFAULT        4               /* dt: qcom,pas-id of qcom,mss */
 static uint32_t pas_mpss = PAS_MPSS_DEFAULT;
+static uint32_t mpss_dtb_memory = 0;            /* SM8550/cliffs: 0x98900000 (q6_mpss_dtb_region) */
+static uint32_t mpss_dtb_size = 0x80000u;       /* 512 KiB */
+static uint32_t pas_mpss_dtb = 0x26u;           /* SM8550/cliffs: mpss_dtb PAS ID */
 
 
 /*
@@ -1128,7 +1133,10 @@ root_file(const char *name, uint64_t *size)
 	}
 	snprintf(path, sizeof(path), "/fw/%s", name);
 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
-		return NULL;
+		snprintf(path, sizeof(path), "/private/var/darwin/%s", name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			return NULL;
+		}
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
@@ -1557,6 +1565,56 @@ step_header(void)
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
+	if (mpss_dtb_memory != 0) {
+		/* Diagnostic: check SCM_PAS_IS_SUPPORTED (2, 7) for adsp(1), modem(4), mpss_dtb(0x26/0x22) */
+		static const uint32_t probe_ids[] = { 1u, 4u, 0x22u, 0x24u, 0x26u, 0x2au };
+		for (unsigned k = 0; k < sizeof(probe_ids) / sizeof(probe_ids[0]); k++) {
+			uint64_t sans = ~0ull;
+			int32_t sr = scm("pas supported?", SCM_CALL(2, 7), SCM_ONE_VALUE, probe_ids[k], 0, 0, 0, &sans);
+			printf("mpss: %u: PAS_IS_SUPPORTED(%#x) -> ret=%d ans=%#llx\n", step, probe_ids[k], sr, sans);
+		}
+		uint64_t dsize = 0, bsize = 0, danswer = ~0ull;
+		uint8_t down = 0, bown = 0;
+		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
+		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
+		if (dmdt != NULL && db01 != NULL && dsize <= PAGE_SIZE && bsize <= mpss_dtb_size) {
+			vm_offset_t dpage = 0;
+			int32_t dr;
+			if (kmem_alloc(kernel_map, &dpage, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+				memcpy((void *)dpage, dmdt, dsize);
+				darwin_cache_flush(dpage, dpage + PAGE_SIZE);
+				settle();
+				dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, kvtophys(dpage), 0, 0, &danswer);
+				kmem_free(kernel_map, dpage, PAGE_SIZE);
+				printf("mpss: %u: dtb init pas=%#x result %d answer %#llx\n", step, pas_mpss_dtb, dr, danswer);
+				if (dr == 0 && danswer == 0) {
+					dr = scm("where the modem dtb will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss_dtb, mpss_dtb_memory, mpss_dtb_size, 0, &danswer);
+					printf("mpss: %u: dtb mem_setup %#x+%#x result %d answer %#llx\n", step, mpss_dtb_memory, mpss_dtb_size, dr, danswer);
+					if (dr == 0 && danswer == 0) {
+						volatile uint8_t *ddst = (volatile uint8_t *)ml_io_map_unmappable(mpss_dtb_memory, mpss_dtb_size, VM_WIMG_WCOMB);
+						if (ddst != NULL) {
+							for (uint64_t i = 0; i < bsize; i++) ddst[i] = db01[i];
+							settle();
+							printf("mpss: %u: dtb segment %llu bytes at %#x, first word %#x\n", step, bsize, mpss_dtb_memory, *(volatile uint32_t *)ddst);
+							ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
+							dr = scm("to authenticate the modem dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &danswer);
+							printf("mpss: %u: dtb auth result %d answer %#llx\n", step, dr, danswer);
+						}
+					}
+				}
+			}
+		} else {
+			printf("mpss: %u: modem_dtb missing or oversized (mdt=%llu b01=%llu limit=%#x)\n", step, dsize, bsize, mpss_dtb_size);
+		}
+		if (dmdt != NULL && down != 0) {
+			void *p = (void *)(uintptr_t)dmdt;
+			kfree_data(p, dsize);
+		}
+		if (db01 != NULL && bown != 0) {
+			void *p = (void *)(uintptr_t)db01;
+			kfree_data(p, bsize);
+		}
+	}
 	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("mpss: %u: no memory\n", step);
@@ -7055,7 +7113,9 @@ wait_for_image(void)
 		if (darwin_image_file("fw", "modem.mdt", &size, NULL) != NULL) {
 			return;
 		}
-		if (rootvnode != NULLVP && vnode_lookup("/fw/modem.mdt", 0, &vnode, context) == 0) {
+		if (rootvnode != NULLVP &&
+		    (vnode_lookup("/fw/modem.mdt", 0, &vnode, context) == 0 ||
+		     vnode_lookup("/private/var/darwin/modem.mdt", 0, &vnode, context) == 0)) {
 			vnode_put(vnode);
 			return;
 		}
@@ -7130,6 +7190,15 @@ soc_override(void)
 	};
 	unsigned said = 0;
 
+	const struct darwin_board *b = darwin_board();
+	if (b != NULL) {
+		if (b->ipc.aoss != 0) aoss.phys = b->ipc.aoss;
+		if (b->ipc.ipcc != 0) ipcc.phys = b->ipc.ipcc;
+		if (b->ipc.smem != 0) smem_phys = b->ipc.smem;
+		if (b->ipc.smem_lock != 0) smem_lock.phys = b->ipc.smem_lock;
+		if (b->rpmh.cmd_db != 0) cmd_db_phys = b->rpmh.cmd_db;
+		if (b->rpmh.rsc != 0) rsc.phys = b->rpmh.rsc;
+	}
 	for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
 		uint32_t phys = 0;
 
@@ -7141,6 +7210,10 @@ soc_override(void)
 	PE_parse_boot_argn("soc_smem", &smem_phys, sizeof(smem_phys));
 	PE_parse_boot_argn("soc_cmd_db", &cmd_db_phys, sizeof(cmd_db_phys));
 	PE_parse_boot_argn("soc_mpss_mem", &mpss_memory, sizeof(mpss_memory));
+	PE_parse_boot_argn("soc_mpss_size", &mpss_memory_size, sizeof(mpss_memory_size));
+	PE_parse_boot_argn("soc_mpss_dtb_mem", &mpss_dtb_memory, sizeof(mpss_dtb_memory));
+	PE_parse_boot_argn("soc_mpss_dtb_size", &mpss_dtb_size, sizeof(mpss_dtb_size));
+	PE_parse_boot_argn("soc_pas_mpss_dtb", &pas_mpss_dtb, sizeof(pas_mpss_dtb));
 	PE_parse_boot_argn("soc_imem", &ipa_imem, sizeof(ipa_imem));
 	PE_parse_boot_argn("soc_ipa_stream", &ipa_stream, sizeof(ipa_stream));
 	PE_parse_boot_argn("soc_ipa_stream_uc", &ipa_stream_uc, sizeof(ipa_stream_uc));
@@ -7163,8 +7236,10 @@ darwin_mpss_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (!darwin_board_has(DARWIN_HAS_MODEM_SM7325)) {
-		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\", and this is not one\n");
+	uint32_t soc_mem_arg = 0;
+	bool has_override = PE_parse_boot_argn("soc_mpss_mem", &soc_mem_arg, sizeof(soc_mem_arg)) && soc_mem_arg != 0;
+	if (!darwin_board_has(DARWIN_HAS_MODEM_SM7325) && !has_override) {
+		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\" (or soc_mpss_mem=...), and this is not one\n");
 		return;
 	}
 	soc_override();
