@@ -1258,7 +1258,17 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
             reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
             reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: FULL/FULL, depth=0, color=0xc0000
         } else {
-            reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+            if (isA7xx()) {
+        // Restore A7XX sysmem CCU/binning state cleanly (never write A6XX rbCcuCntlSysmem() into A7XX RB_CCU_CNTL!).
+        constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
+        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
+        reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: sysmem FULL/FULL @ 0xc0000
+        reg(stream, 0x00008812u, 0x3ffu);
+        reg(stream, 0x00008e06u, 0x02080000u);
+        reg(stream, 0x000088e4u, 0x0u); // CLEAR_MODE_SYSMEM
+    } else {
+        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+    }
         }
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
@@ -2465,9 +2475,13 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     // (the depth's 4 bytes a sample and the stencil's 1, after the colours, shared out by bytes as they are)
     const uint32_t depthBpp = pass.depth != nullptr ? 4 * S : 0, stencilBpp = pass.stencil != nullptr ? S : 0;
     bytes += depthBpp + stencilBpp;
-    // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
-    // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
-    // the bins: a stray write there would show, not hang the colour cache above them)
+    // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules on
+    // A6XX, 96 x 32 on FD735 fit their share whatever the bins' shape), among the likely attachments; an unlikely one
+    // has none (its base 0, inside the bins: a stray write there would show, not hang the colour cache above them)
+    // FD735: 1536 KiB GMEM, num_ccu=3, color cache EIGHTH @ 0x17a000.
+    // On 3-CCU A735, align attachment bases down to 48 KiB (3 * 16 KiB) so every CCU slice stays aligned.
+    const uint32_t gmemBudget = isA7xx() ? ((1536u * 1024u) - (3u * 64u * 1024u / 8u)) : kGmemCcuColorOffset;
+    const uint32_t gmemAlign = isA7xx() ? 0xc000u : 0x4000u;
     GmemPlan p;
     p.samples = S;
     uint32_t before = 0;
@@ -2479,21 +2493,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.base[i] = uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign;
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = (uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.depthBase = uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign;
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = (uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.stencilBase = uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign;
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = (uint32_t(uint64_t(gmemBudget) * before / bytes) / gmemAlign * gmemAlign) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2502,60 +2516,58 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     return true;
 }
 
-// the rows a bin BINW wide holds in every attachment's room, a multiple of kTileAlignH (below it: none fits)
+// the rows a bin BINW wide holds in every attachment's room, a multiple of tileAlignH (below it: none fits)
+// FD735 uses tile_align_w=96 (non-power-of-2!), tile_align_h=32 (Mesa 25.0.7 freedreno_devices.py).
+static uint32_t tileAlignW() { return isA7xx() ? 96u : kTileAlignW; }
+static uint32_t tileAlignH() { return isA7xx() ? 32u : kTileAlignH; }
 static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
+    const uint32_t ah = tileAlignH();
     uint32_t fit = kTileMaxH;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
-        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
+        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / ah * ah);
     }
-    if (p.depthBpp != 0) fit = std::min(fit, p.depthRoom / (binW * p.depthBpp) / kTileAlignH * kTileAlignH);
-    if (p.stencilBpp != 0) fit = std::min(fit, p.stencilRoom / (binW * p.stencilBpp) / kTileAlignH * kTileAlignH);
+    if (p.depthBpp != 0) fit = std::min(fit, p.depthRoom / (binW * p.depthBpp) / ah * ah);
+    if (p.stencilBpp != 0) fit = std::min(fit, p.stencilRoom / (binW * p.stencilBpp) / ah * ah);
     return fit;
 }
 
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
+    const uint32_t aw = tileAlignW(), ah = tileAlignH();
     GmemPlan p = *plan;
-    p.x0 = area[0] & ~(kTileAlignW - 1);
-    p.y0 = area[1] & ~(kTileAlignH - 1);
+    p.x0 = (area[0] / aw) * aw;
+    p.y0 = (area[1] / ah) * ah;
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
-    // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
-    // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
-    // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
     if (p.binW == 0) {
-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
-        p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+        p.cols = divUp(alignUp(w, aw), kTileMaxW);
+        p.binW = alignUp(divUp(w, p.cols), aw);
         const uint32_t stripRows = binRows(p, p.binW);
-        // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
-        // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
-        // the strips', then the columns balanced. Adding columns to the strips instead lost a bin's area to the rows'
-        // alignment: Maps' 832 x 16 went to 416 x 32 and stopped there)
-        const uint32_t most = stripRows >= kTileAlignH ? p.cols * divUp(h, stripRows) * 5 / 4 : 0;
+        const uint32_t most = stripRows >= ah ? p.cols * divUp(h, stripRows) * 5 / 4 : 0;
         uint32_t bestW = 0;
         double bestSkew = 0;
-        for (uint32_t bh = kTileAlignH; p.square && most != 0 && bh <= std::min(kTileMaxH, alignUp(h, kTileAlignH)); bh += kTileAlignH) {
-            uint32_t bw = std::min(kTileMaxW, alignUp(w, kTileAlignW));
+        for (uint32_t bh = ah; p.square && most != 0 && bh <= std::min(kTileMaxH, alignUp(h, ah)); bh += ah) {
+            uint32_t bw = std::min(kTileMaxW, alignUp(w, aw));
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) bw = std::min(bw, p.room[i] / (bh * p.bpp[i]));
             }
             if (p.depthBpp != 0) bw = std::min(bw, p.depthRoom / (bh * p.depthBpp));
             if (p.stencilBpp != 0) bw = std::min(bw, p.stencilRoom / (bh * p.stencilBpp));
-            bw = bw / kTileAlignW * kTileAlignW;
-            if (bw < kTileAlignW) break;
+            bw = bw / aw * aw;
+            if (bw < aw) break;
             if (divUp(w, bw) * divUp(h, bh) > most) continue;
             const double skew = std::fabs(std::log(double(bw) / double(bh)));
             if (bestW == 0 || skew < bestSkew) bestW = bw, bestSkew = skew;
         }
         if (bestW != 0) {
             p.cols = divUp(w, bestW);
-            p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+            p.binW = alignUp(divUp(w, p.cols), aw);
         }
     } else {
         p.cols = divUp(w, p.binW);
     }
     const uint32_t fit = binRows(p, p.binW);
-    if (fit < kTileAlignH) return false;
+    if (fit < ah) return false;
     p.rows = divUp(h, fit);
-    p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
+    p.binH = alignUp(divUp(h, p.rows), ah);
     for (uint32_t k = 0; k < 4; k++) p.area[k] = area[k];
     *plan = p;
     return true;
@@ -3006,7 +3018,17 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+    if (isA7xx()) {
+        // Restore A7XX sysmem CCU/binning state cleanly (never write A6XX rbCcuCntlSysmem() into A7XX RB_CCU_CNTL!).
+        constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
+        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
+        reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: sysmem FULL/FULL @ 0xc0000
+        reg(stream, 0x00008812u, 0x3ffu);
+        reg(stream, 0x00008e06u, 0x02080000u);
+        reg(stream, 0x000088e4u, 0x0u); // CLEAR_MODE_SYSMEM
+    } else {
+        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+    }
     crumb(0x999);
 }
 
