@@ -1640,9 +1640,9 @@ step_header(void)
 	darwin_cache_flush(page, page + PAGE_SIZE);
 	settle();
 	uint64_t mphys = kvtophys(page);
-	if (mphys >= 0x900000000ull && mpss_memory != 0 && MPSS_MEMORY_SIZE >= 0x10000u) {
-		/* Stage modem header in 32-bit tail of mpss_region (BSS area) because TZ rejects >0x900000000 */
-		uint64_t mstage_phys = (uint64_t)mpss_memory + MPSS_MEMORY_SIZE - 0x10000ull;
+	if (mphys >= 0x900000000ull && mpss_dtb_memory != 0 && mpss_dtb_size >= 0x20000u) {
+		/* Stage modem header in 32-bit q6_mpss_dtb_region tail (0x98960000), outside mpss_region so step_image() never overwrites an XPU-locked metadata page */
+		uint64_t mstage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - 0x20000ull;
 		volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 		if (mstage != NULL) {
 			for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < image.header_size) ? image.header[i] : 0;
