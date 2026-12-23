@@ -13,10 +13,11 @@
  * Optional tuning boot-args (for bring-up):
  *   gpr_clk=0xXXX    override PRM clock ID (default: probe 0x200, 0x206, 0x550, 0x307)
  *   gpr_lpaif=N      override TDM lpaif_type (default 3 = LPAIF_VA)
- *   gpr_intf=N       override TDM intf_idx (default 0 = PRIMARY)
+ *   gpr_intf=N       override TDM intf_idx (default 0; this DSP rejects 2)
  *   gpr_sync=N       override TDM sync_mode (default 0 = SHORT; 1 = LONG)
  *   gpr_slots=N      override TDM nslots_per_frame (default 4)
  *   gpr_slot_mask=N  override TDM active slot mask (default 0x3)
+ *   gpr_lane=N       override TDM lane mask (default 2 = SD1, stock Forte ACDB)
  *   gpr_rate=N       override sample rate Hz (default 96000)
  *   gpr_lpi=1        program lpi_pinctrl@6e80000 pins 0..3 to func2, 8 mA (after LPASS_CORE vote)
  *   gpr_below=N      amp attenuation in eighths of a dB below Android's level (default 144 = -18 dB)
@@ -55,6 +56,7 @@ extern lck_mtx_t darwin_smmu_lock;
 #define GA_RSP_WR_DATA_BUF_DONE_V2      0x05001004u
 
 #define GA_MOD_WR_SH_MEM_EP             0x07001000u
+#define GA_MOD_PCM_CNV                  0x07001003u
 #define GA_MOD_TDM_SINK                 0x0700100Eu
 #define GA_MEDIA_FMT_PCM                0x09001000u
 
@@ -65,16 +67,19 @@ extern lck_mtx_t darwin_smmu_lock;
 #define GA_MOD_PARAM_PROP               0x08001003u
 #define GA_MOD_PARAM_CONN               0x08001004u
 #define GA_PARAM_MEDIA_FORMAT           0x0800100Cu
+#define GA_PARAM_PCM_OUTPUT_FMT         0x08001008u
 #define GA_PARAM_HW_EP_MF_CFG           0x08001017u
 #define GA_PARAM_HW_EP_FRAME_SZ_FACTOR  0x08001018u
 #define GA_PARAM_TDM_INTF_CFG_ALT       0x0800101Au
 #define GA_PARAM_TDM_INTF_CFG           0x0800101Bu
+#define GA_PARAM_TDM_LANE_CFG           0x0800106Au
 
 #define GA_SG1                          0x4001u
 #define GA_SG2                          0x4002u
 #define GA_CT1                          0x4101u
 #define GA_CT2                          0x4102u
 #define GA_M_EP                         0x4201u
+#define GA_M_CNV                        0x4202u
 #define GA_M_TDM                        0x4203u
 
 #define GA_IOVA_BASE                    0x10000000ull
@@ -100,6 +105,7 @@ static struct {
 	uint32_t rate;
 	uint32_t nslots;
 	uint32_t slot_mask;
+	uint32_t lane_mask;
 	uint32_t lpaif_type;
 	uint32_t intf_idx;
 	uint32_t sync_mode;
@@ -526,8 +532,8 @@ ga_mem_map(void)
 static bool
 ga_graph_open(void)
 {
-	/* Inline WR_SH_MEM_EP -> TDM_SINK (440 bytes payload + 16 apm hdr + 24 gpr hdr = 480 < 512) */
-	uint8_t pl[464];
+	/* WR_SH_MEM_EP -> PCM_CNV -> TDM_SINK (480 bytes payload) */
+	uint8_t pl[520];
 	struct ga_buf b = { pl, 0, sizeof(pl) };
 
 	/* 1. Sub-graph config (2 sub-graphs, 3 props each) */
@@ -558,26 +564,29 @@ ga_graph_open(void)
 	ga_w32(&b, 0x08001014u); ga_w32(&b, 4u); ga_w32(&b, 2u);
 	ga_pad8(&b);
 
-	/* 3. Module list (2 entries, 1 module each) */
-	ga_phdr(&b, 1u, GA_MOD_PARAM_LIST, 44u);
+	/* 3. Module list: WR_SH_MEM_EP + PCM_CNV in stream SG, TDM_SINK in device SG */
+	ga_phdr(&b, 1u, GA_MOD_PARAM_LIST, 52u);
 	ga_w32(&b, 2u);
-	ga_w32(&b, GA_SG1); ga_w32(&b, GA_CT1); ga_w32(&b, 1u);
+	ga_w32(&b, GA_SG1); ga_w32(&b, GA_CT1); ga_w32(&b, 2u);
 	ga_w32(&b, GA_MOD_WR_SH_MEM_EP); ga_w32(&b, GA_M_EP);
+	ga_w32(&b, GA_MOD_PCM_CNV); ga_w32(&b, GA_M_CNV);
 	ga_w32(&b, GA_SG2); ga_w32(&b, GA_CT2); ga_w32(&b, 1u);
 	ga_w32(&b, GA_MOD_TDM_SINK); ga_w32(&b, GA_M_TDM);
 	ga_pad8(&b);
 
 	/* 4. Module properties (port info) */
-	ga_phdr(&b, 1u, GA_MOD_PARAM_PROP, 52u);
-	ga_w32(&b, 2u);
+	ga_phdr(&b, 1u, GA_MOD_PARAM_PROP, 76u);
+	ga_w32(&b, 3u);
 	ga_w32(&b, GA_M_EP);  ga_w32(&b, 1u); ga_w32(&b, 0x08001015u); ga_w32(&b, 8u); ga_w32(&b, 0u); ga_w32(&b, 1u);
+	ga_w32(&b, GA_M_CNV); ga_w32(&b, 1u); ga_w32(&b, 0x08001015u); ga_w32(&b, 8u); ga_w32(&b, 1u); ga_w32(&b, 1u);
 	ga_w32(&b, GA_M_TDM); ga_w32(&b, 1u); ga_w32(&b, 0x08001015u); ga_w32(&b, 8u); ga_w32(&b, 1u); ga_w32(&b, 0u);
 	ga_pad8(&b);
 
-	/* 5. Module connection: M_EP:1 -> M_TDM:2 */
-	ga_phdr(&b, 1u, GA_MOD_PARAM_CONN, 20u);
-	ga_w32(&b, 1u);
-	ga_w32(&b, GA_M_EP); ga_w32(&b, 1u); ga_w32(&b, GA_M_TDM); ga_w32(&b, 2u);
+	/* 5. Module connections: M_EP:1 -> M_CNV:2, M_CNV:1 -> M_TDM:2 */
+	ga_phdr(&b, 1u, GA_MOD_PARAM_CONN, 36u);
+	ga_w32(&b, 2u);
+	ga_w32(&b, GA_M_EP); ga_w32(&b, 1u); ga_w32(&b, GA_M_CNV); ga_w32(&b, 2u);
+	ga_w32(&b, GA_M_CNV); ga_w32(&b, 1u); ga_w32(&b, GA_M_TDM); ga_w32(&b, 2u);
 	ga_pad8(&b);
 
 	tell("adsp: gpr: GRAPH_OPEN payload=%u bytes\n", b.pos);
@@ -589,19 +598,31 @@ ga_graph_open(void)
 }
 
 static bool
-ga_graph_cfg(void)
+ga_param_cfg(const char *label, uint32_t iid, uint32_t pid, const void *data, uint32_t len)
 {
 	uint8_t pl[64];
+	struct ga_buf b = { pl, 0, sizeof(pl) };
+
+	ga_phdr(&b, iid, pid, len);
+	if (len != 0u) {
+		memcpy(b.p + b.pos, data, len);
+		b.pos += len;
+	}
+	return ga_apm_cmd(label, GA_GPR_PORT_APM, GA_APM_CMD_SET_CFG, b.p, b.pos, NULL);
+}
+
+static bool
+ga_graph_cfg(void)
+{
+	uint8_t pl[192];
 	struct ga_buf b;
-	bool tdm_ok = false;
-	uint32_t pids[2] = { GA_PARAM_TDM_INTF_CFG, GA_PARAM_TDM_INTF_CFG_ALT };
 
 	/* 1. WR_SH_MEM_EP media format: PCM 32-bit LE stereo @ ga.rate */
 	b = (struct ga_buf){ pl, 0, sizeof(pl) };
-	ga_phdr(&b, GA_M_EP, GA_PARAM_MEDIA_FORMAT, 32u);
+	ga_phdr(&b, GA_M_EP, GA_PARAM_MEDIA_FORMAT, 30u);
 	ga_w32(&b, 1u); /* FIXED_POINT */
 	ga_w32(&b, GA_MEDIA_FMT_PCM);
-	ga_w32(&b, 20u);
+	ga_w32(&b, 18u); /* sizeof(payload) for 2 channels */
 	ga_w32(&b, ga.rate);
 	ga_w16(&b, 32u); /* bit_width */
 	ga_w16(&b, 1u);  /* LSB aligned */
@@ -615,51 +636,68 @@ ga_graph_cfg(void)
 		return false;
 	}
 
-	/* 2. TDM_SINK interface config: try 0x0800101B (ACDB) then 0x0800101A */
-	for (unsigned i = 0; i < 2; i++) {
-		char lbl[48];
-		b = (struct ga_buf){ pl, 0, sizeof(pl) };
-		ga_phdr(&b, GA_M_TDM, pids[i], 28u);
-		ga_w32(&b, ga.lpaif_type);
-		ga_w32(&b, ga.intf_idx);
-		ga_w16(&b, 1u); /* sync_src: INTERNAL */
-		ga_w16(&b, 1u); /* ctrl_data_out_enable */
-		ga_w32(&b, ga.slot_mask);
-		ga_w16(&b, (uint16_t)ga.nslots);
-		ga_w16(&b, 32u); /* slot_width */
-		ga_w16(&b, (uint16_t)ga.sync_mode);
-		ga_w16(&b, 0u); /* invert_sync */
-		ga_w16(&b, 1u); /* 1-cycle data delay */
-		ga_w16(&b, 0u); /* reserved */
-		ga_pad8(&b);
-		snprintf(lbl, sizeof(lbl), "TDM_CFG(%#x,lpaif=%u,idx=%u)", pids[i], ga.lpaif_type, ga.intf_idx);
-		if (ga_apm_cmd(lbl, GA_GPR_PORT_APM, GA_APM_CMD_SET_CFG, b.p, b.pos, NULL)) {
-			tdm_ok = true;
-			break;
+	/* 2. PCM_CNV output: 32-bit LE stereo, de-interleaved unpacked (TDM sink input) */
+	b = (struct ga_buf){ pl, 0, sizeof(pl) };
+	ga_phdr(&b, GA_M_CNV, GA_PARAM_PCM_OUTPUT_FMT, 30u);
+	ga_w32(&b, 1u); /* FIXED_POINT */
+	ga_w32(&b, GA_MEDIA_FMT_PCM);
+	ga_w32(&b, 18u); /* sizeof(payload) for 2 channels */
+	ga_w16(&b, 32u); /* bit_width */
+	ga_w16(&b, 1u);  /* LSB aligned */
+	ga_w16(&b, 32u); /* bits_per_sample */
+	ga_w16(&b, 31u); /* q_factor */
+	ga_w16(&b, 1u);  /* little endian */
+	ga_w16(&b, 3u);  /* DEINTERLEAVED_UNPACKED */
+	ga_w16(&b, 0u);  /* reserved */
+	ga_w16(&b, 2u);  /* 2 channels */
+	ga_w8(&b, 1u); ga_w8(&b, 2u); /* FL, FR */
+	ga_pad8(&b);
+	if (!ga_apm_cmd("CNV_OUT_32B", GA_M_CNV, GA_APM_CMD_SET_CFG, b.p, b.pos, NULL)) {
+		return false;
+	}
+
+	/* 3. TDM_SINK parameters, one SET_CFG each */
+	{
+		uint8_t data[32];
+		struct ga_buf db;
+		uint32_t fsf = 1u;
+
+		db = (struct ga_buf){ data, 0, sizeof(data) };
+		ga_w32(&db, ga.rate);
+		ga_w16(&db, 32u);
+		ga_w16(&db, 2u);
+		ga_w32(&db, 1u);
+		if (!ga_param_cfg("TDM_MF", GA_M_TDM, GA_PARAM_HW_EP_MF_CFG, data, db.pos)) {
+			return false;
+		}
+		if (!ga_param_cfg("TDM_FSF", GA_M_TDM, GA_PARAM_HW_EP_FRAME_SZ_FACTOR, &fsf, 4u)) {
+			return false;
+		}
+
+		db = (struct ga_buf){ data, 0, sizeof(data) };
+		ga_w32(&db, ga.lpaif_type);
+		ga_w32(&db, ga.intf_idx);
+		ga_w16(&db, 1u);
+		ga_w16(&db, 1u);
+		ga_w32(&db, ga.slot_mask);
+		ga_w16(&db, (uint16_t)ga.nslots);
+		ga_w16(&db, 32u);
+		ga_w16(&db, (uint16_t)ga.sync_mode);
+		ga_w16(&db, 0u);
+		ga_w16(&db, 1u);
+		ga_w16(&db, 0u);
+		if (!ga_param_cfg("TDM_INTF", GA_M_TDM, GA_PARAM_TDM_INTF_CFG, data, db.pos)) {
+			return false;
+		}
+
+		db = (struct ga_buf){ data, 0, sizeof(data) };
+		ga_w16(&db, (uint16_t)ga.lane_mask);
+		ga_w16(&db, 0u);
+		if (!ga_param_cfg("TDM_LANE", GA_M_TDM, GA_PARAM_TDM_LANE_CFG, data, db.pos)) {
+			return false;
 		}
 	}
-	if (!tdm_ok) {
-		return false;
-	}
-
-	/* 3. HW_EP media format */
-	b = (struct ga_buf){ pl, 0, sizeof(pl) };
-	ga_phdr(&b, GA_M_TDM, GA_PARAM_HW_EP_MF_CFG, 12u);
-	ga_w32(&b, ga.rate);
-	ga_w16(&b, 32u);
-	ga_w16(&b, 2u);
-	ga_w32(&b, 1u);
-	ga_pad8(&b);
-	if (!ga_apm_cmd("HW_EP_MF", GA_GPR_PORT_APM, GA_APM_CMD_SET_CFG, b.p, b.pos, NULL)) {
-		return false;
-	}
-
-	/* 4. HW_EP frame size factor */
-	b = (struct ga_buf){ pl, 0, sizeof(pl) };
-	ga_phdr(&b, GA_M_TDM, GA_PARAM_HW_EP_FRAME_SZ_FACTOR, 4u);
-	ga_w32(&b, 1u);
-	ga_pad8(&b);
-	return ga_apm_cmd("HW_EP_FS", GA_GPR_PORT_APM, GA_APM_CMD_SET_CFG, b.p, b.pos, NULL);
+	return true;
 }
 
 static void
@@ -773,13 +811,15 @@ ga_run(uint32_t mode)
 	ga.rate = 96000u;
 	ga.nslots = 4u;
 	ga.slot_mask = 0x3u;
+	ga.lane_mask = 2u;  /* Forte ACDB: lane 1 (SD1) */
 	ga.lpaif_type = 3u; /* LPAIF_VA */
-	ga.intf_idx = 0u;   /* PRIMARY */
+	ga.intf_idx = 0u;   /* this DSP rejects Forte ACDB index 2 */
 	ga.sync_mode = 0u;  /* SHORT */
 	ga.below = 144u;    /* -18 dB under Android's level */
 	PE_parse_boot_argn("gpr_rate", &ga.rate, sizeof(ga.rate));
 	PE_parse_boot_argn("gpr_slots", &ga.nslots, sizeof(ga.nslots));
 	PE_parse_boot_argn("gpr_slot_mask", &ga.slot_mask, sizeof(ga.slot_mask));
+	PE_parse_boot_argn("gpr_lane", &ga.lane_mask, sizeof(ga.lane_mask));
 	PE_parse_boot_argn("gpr_lpaif", &ga.lpaif_type, sizeof(ga.lpaif_type));
 	PE_parse_boot_argn("gpr_intf", &ga.intf_idx, sizeof(ga.intf_idx));
 	PE_parse_boot_argn("gpr_sync", &ga.sync_mode, sizeof(ga.sync_mode));
@@ -792,8 +832,8 @@ ga_run(uint32_t mode)
 	PE_parse_boot_argn("gpr_keep", &keep, sizeof(keep));
 
 	bclk = ga.rate * ga.nslots * 32u;
-	tell("adsp: gpr: audio start mode=%u rate=%u slots=%u mask=%#x lpaif=%u idx=%u sync=%u bclk=%u\n",
-	    mode, ga.rate, ga.nslots, ga.slot_mask, ga.lpaif_type, ga.intf_idx, ga.sync_mode, bclk);
+	tell("adsp: gpr: audio start mode=%u rate=%u slots=%u mask=%#x lane=%#x lpaif=%u idx=%u sync=%u bclk=%u\n",
+	    mode, ga.rate, ga.nslots, ga.slot_mask, ga.lane_mask, ga.lpaif_type, ga.intf_idx, ga.sync_mode, bclk);
 
 	/* Summarize DSP intents (one line) */
 	{
