@@ -40,9 +40,11 @@ esac
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libdarwin.dylib" "$O/src/inject.c"
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
+PFW="$SDK/System/Library/PrivateFrameworks"
+[ -d "$PFW/CMPhoto.framework" ] || PFW="$RN/userland/stub"
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
 $DYN -fobjc-arc -c -o "$O/inject_shader_hud.o" "$RN/userland/inject_shader_hud.m"
-$DYN "${SB_DEFS[@]}" -DDARWIN_POSTER_SWITCHER=1 -dynamiclib -install_name /darwin/lib/libdarwin-sb.dylib -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-sb.dylib" "$O/src/inject_sb.c" "$O/inject_shader_hud.o" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/heic_vt.c"
+$DYN "${SB_DEFS[@]}" -DDARWIN_POSTER_SWITCHER=1 -dynamiclib -install_name /darwin/lib/libdarwin-sb.dylib -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -lobjc -F"$PFW" -weak_framework CMPhoto -o "$O/libdarwin-sb.dylib" "$O/src/inject_sb.c" "$O/inject_shader_hud.o" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/heic_vt.c"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-camapp.dylib -lobjc -o "$O/libdarwin-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
 # (libdarwin-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
@@ -70,7 +72,7 @@ $DYN -fblocks -dynamiclib -install_name /darwin/lib/libdarwin-fairplay.dylib -fr
 # the layer tree of any application on the notification com.darwin.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libdarwin-layers.dylib" "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$PFW" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/darwin-audio when the kernel has it
 $DYN -DDARWIN_IOS27 -bundle -framework CoreFoundation -o "$O/DarwinAudio" "$RN/../components/audio/audio_plugin.c"
@@ -120,6 +122,10 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework 
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
-	"$LDID" -S "$f"
+	if [ -x "$LDID" ]; then
+		"$LDID" -S "$f"
+	else
+		codesign -s - -f "$f"
+	fi
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
 done
