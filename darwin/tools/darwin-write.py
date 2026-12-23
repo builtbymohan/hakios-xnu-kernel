@@ -64,7 +64,7 @@ except ModuleNotFoundError as e:
 
 NAME = 'darwin'
 BS = 4096
-SYSTEM_END = 2042368            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
+SYSTEM_END = 3145728            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c (12 GiB)
 DEV = '/dev/block/by-name/darwin'
 TMP = '/data/local/tmp/darwin-write.img'
 CHUNK_BLOCKS = max(1, int(os.environ.get('DARWIN_CHUNK_MIB', '64'))) * (1 << 20) // BS

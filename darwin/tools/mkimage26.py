@@ -3,7 +3,7 @@
 phone's ARMv8.2 cores: every arm64e Mach-O goes through pacstrip, the dyld shared cache is the one
 pacstrip rewrote (darwin26/dyld-strip).
 
-usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
+usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] [--full] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
                                                               repository; darwin/tools/unpack.sh)
 
   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
@@ -17,6 +17,9 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
           flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
           the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
+  --full  the whole system filesystem: every regular file of the rootfs (but private/var) and of
+          both cryptexes (but the original shared cache), all languages and empty directories, all
+          applications and their resources, sounds, models and wallpapers; for the flash only
 
 /System/Library/Extensions/DarwinMetal.bundle leads to /darwin/lib/DarwinMetal.bundle, the plug-in Metal opens
 when the kernel names it (boot-arg metal=1; components/metal/plugin/plugin, built by darwin/userland/metal.sh into the small image).
@@ -155,7 +158,7 @@ def metal_small(rel, size):
 
 
 METAL = False
-# --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
+# --metal is the image for the flash, with 12 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
 # resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
 # which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
 # 2.6 GB more, 7.4 GB in all). Programs open them and stop when they are not there: MessagesBlastDoor, the sandbox
@@ -237,6 +240,7 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
+FULL = False
 
 
 def is_arm64e_macho(path):
@@ -263,7 +267,61 @@ def is_arm64e_macho(path):
     return False
 
 
+ROOT_ARTIFACTS = ('.b', '.done', '.file', '.nofollow', '.resolve')
+
+
+def full_selection():
+    """--full: every regular file of the rootfs and cryptexes, but the data volume and the original cache."""
+    chosen = []
+    for base, prefix, skip in ((ROOT, '', ('private/var/',)),
+                               (f'{I}/cryptex/os', 'System/Cryptexes/OS/',
+                                ('System/Library/Caches/com.apple.dyld/',)),
+                               (f'{I}/cryptex/app', 'System/Cryptexes/App/', ())):
+        for dp, dn, fns in os.walk(base):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                if os.path.islink(full) or not os.path.isfile(full) or fn.endswith(A2S):
+                    continue
+                rel = full[len(base) + 1:]
+                if rel.split('/', 1)[0] in ROOT_ARTIFACTS:
+                    continue
+                if base == ROOT and rel.startswith('private/var/staged_system_apps/'):
+                    rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
+                elif rel.startswith(skip):
+                    continue
+                chosen.append((prefix + rel, full))
+    return chosen
+
+
+def mirror_dirs():
+    """--full: make every directory of the rootfs and cryptexes, including empty ones (all .lproj)."""
+    made = 0
+    for base, prefix, skip in ((ROOT, '', ('private/var/',)),
+                               (f'{I}/cryptex/os', 'System/Cryptexes/OS/',
+                                ('System/Library/Caches/com.apple.dyld/',)),
+                               (f'{I}/cryptex/app', 'System/Cryptexes/App/', ())):
+        for dp, dn, _ in os.walk(base):
+            for name in dn:
+                full = os.path.join(dp, name)
+                if os.path.islink(full):
+                    continue
+                rel = full[len(base) + 1:]
+                if rel.split('/', 1)[0] in ROOT_ARTIFACTS:
+                    continue
+                if base == ROOT and rel.startswith('private/var/staged_system_apps/'):
+                    rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
+                elif rel.startswith(skip):
+                    continue
+                dst = os.path.join(WORK, prefix + rel)
+                if not os.path.isdir(dst):
+                    os.makedirs(dst, exist_ok=True)
+                    made += 1
+    return made
+
+
 def selection(minimal):
+    if FULL:
+        return full_selection()
     if minimal:
         chosen = [(rel, ROOT + '/' + rel) for rel in MIN_FILES if os.path.isfile(ROOT + '/' + rel)]
         for dp, dn, fns in os.walk(ROOT + '/private/etc'):     # the user database, and the rest of /etc
@@ -732,10 +790,11 @@ def write_job_cache(jobs):
 
 
 def main():
-    global PRUNE, METAL
+    global PRUNE, METAL, FULL
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv
+    FULL = '--full' in sys.argv
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
@@ -757,7 +816,7 @@ def main():
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
-    lprojs = english_lprojs()
+    lprojs = mirror_dirs() if FULL else english_lprojs()
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
     # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
     # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)
@@ -851,13 +910,17 @@ def main():
             print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
         else:
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
-    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
-          f'.lproj directories, cache from {CACHE}')
+    if FULL:
+        print(f'mkimage26: full system: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), '
+              f'{lprojs} directories mirrored, cache from {CACHE}')
+    else:
+        print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
+              f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
+        if not (METAL or FULL):
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
-        # (--metal: an image for the flash, which has no such limit)
+        # (--metal/--full: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
               'past what one fastboot download takes into RAM')
 

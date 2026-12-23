@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 BS = 4096
-SYSTEM_END = 2042368            # UFS_WRITE_FIRST of bsd/dev/board/ufs.c: past it, the kernel's part
+SYSTEM_END = 3145728            # UFS_WRITE_FIRST of bsd/dev/board/ufs.c: past it, the kernel's part (12 GiB)
 RAW, FILL, DONT_CARE = 0xcac1, 0xcac2, 0xcac3
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
