@@ -226,9 +226,18 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
         resident_.clear();
         residentBytes_ = 0;
     }
-    std::shared_ptr<Buffer> b = newBuffer(gpu_, 4ull * std::max<uint32_t>(k.numWords, 1), why);
+    // A7xx shader instruction prefetch can read past the end of a long program buffer (SMMU faults hit
+    // program_base + 0x8000 with syndrome 0x1f0003). Pad A7xx program buffers with a 32 KiB zeroed tail.
+    const uint64_t codeBytes = 4ull * std::max<uint32_t>(k.numWords, 1);
+    const uint64_t allocBytes = a6xx::isA7xx() ? (codeBytes + 0x8000ull) : codeBytes;
+    std::shared_ptr<Buffer> b = newBuffer(gpu_, allocBytes, why);
     if (b == nullptr || b->contents() == nullptr) return nullptr;
     memcpy(b->contents(), k.words, 4ull * k.numWords);
+    if (a6xx::isA7xx() && k.instrlen >= 100) {
+        std::fprintf(stderr, "ArcturusEngine: prog va=%#llx instr=%u words=%u code=%#llx alloc=%#llx\n",
+                     (unsigned long long)b->gpuAddress(), k.instrlen, k.numWords,
+                     (unsigned long long)codeBytes, (unsigned long long)allocBytes);
+    }
     resident_.emplace(k.words, Resident{std::vector<uint32_t>(k.words, k.words + k.numWords), b});
     residentBytes_ += 4ull * k.numWords;
     return b;

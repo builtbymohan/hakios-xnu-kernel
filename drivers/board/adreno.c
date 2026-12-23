@@ -1416,6 +1416,8 @@ smmu_context(const struct gpu_space *space)
 }
 
 /* What a context has recorded of a request it could not serve. */
+static uint64_t gpu_last_far;
+
 static bool
 space_faulted(const struct gpu_space *space)
 {
@@ -1424,9 +1426,10 @@ space_faulted(const struct gpu_space *space)
 	if ((status & SMMU_FSR_ALL) == 0) {             /* bits 10:9 only tell the format of the syndrome */
 		return false;
 	}
+	uint64_t far = (uint64_t)rd(smmu.base + context + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + context + SMMU_CB_FAR);
+	gpu_last_far = far;
 	printf("adreno: %u: THE SMMU REFUSED %s: status %#x, address %#llx, syndrome %#x\n", step, space->name, status,
-	    (uint64_t)rd(smmu.base + context + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + context + SMMU_CB_FAR),
-	    rd(smmu.base + context + SMMU_CB_FSYNR0));
+	    far, rd(smmu.base + context + SMMU_CB_FSYNR0));
 	return true;
 }
 
@@ -4115,6 +4118,23 @@ darwin_gpu_ib(uint64_t ib[2])
 	}
 	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
 	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+}
+
+void
+darwin_gpu_ib_rem(uint32_t rem[2])
+{
+	if (!gpu_kept || !gx_on("where the command processor is")) {
+		rem[0] = rem[1] = 0;
+		return;
+	}
+	rem[0] = rd(gpu.base + CP_IB1_REM_SIZE);
+	rem[1] = rd(gpu.base + CP_IB2_REM_SIZE);
+}
+
+uint64_t
+darwin_gpu_last_far(void)
+{
+	return gpu_last_far;
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */

@@ -73,6 +73,8 @@ uint32_t darwin_gpu_last(void);
 void darwin_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void darwin_gpu_report(const char * why);
 void darwin_gpu_ib(uint64_t ib[2]);
+void darwin_gpu_ib_rem(uint32_t rem[2]);
+uint64_t darwin_gpu_last_far(void);
 static void gpuSayWhose(void);
 bool darwin_gpu_recover(void);
 void darwin_gpu_stop(void);
@@ -750,6 +752,10 @@ static void
 spareDrop(struct gpu_spare * s)
 {
 	if (darwin_gpu_ready()) {
+		uint32_t last = darwin_gpu_last();
+		if (last != 0 && !darwin_gpu_done(last)) {
+			return; /* wait until all in-flight GPU work completes before unmapping */
+		}
 		if (darwin_gpu_unmap(s->address, s->size)) {
 			darwin_gpu_address_free(s->address, s->size);
 		} else {
@@ -920,6 +926,7 @@ class DarwinGPUUserClient : public IOUserClient
 
 public:
 	bool says(uint64_t address, const char * which);
+	bool saysFar(uint64_t far);
 	void memoryUse(uint64_t * own, uint64_t * surfaces, uint32_t * buffers, uint64_t * kept) const;
 	const char * line(uint64_t own, uint64_t surfaces, uint32_t buffers, uint64_t kept)
 	{
@@ -1109,21 +1116,37 @@ DarwinGPUUserClient::says(uint64_t address, const char * which)
 			if (mp != NULL) {
 				const uint32_t * w = (const uint32_t *)((const uint8_t *)mp->getVirtualAddress() + off);
 				uint32_t avail = (uint32_t)((b->size - off) / 4);
-				uint32_t cap = avail < 2048 ? avail : 2048;
+				uint32_t rem[2] = { 0, 0 };
+				darwin_gpu_ib_rem(rem);
+				uint64_t far = darwin_gpu_last_far();
+				uint32_t r = (which[4] == 'f') ? rem[0] : rem[1];
+				uint32_t cap = avail < 65536 ? avail : 65536;
 				uint32_t printed = 0;
-				darwin_tl("DarwinGPU:   dump %s off=%#llx avail=%u\n", which, (unsigned long long)off, avail);
-				for (uint32_t j = 0; j < cap && printed < 40; ) {
+				darwin_tl("DarwinGPU:   dump %s off=%#llx avail=%u rem=%u far=%#llx\n", which, (unsigned long long)off, avail, r, (unsigned long long)far);
+				// First, find packets around the fault/stall and any pointer near `far`
+				uint32_t stop_lo = (r > 0 && r < cap) ? ((cap - r > 64) ? (cap - r - 64) : 0) : 0;
+				uint32_t stop_hi = (r > 0 && r < cap) ? ((cap - r + 16 < cap) ? (cap - r + 16) : cap) : 2048;
+				for (uint32_t j = 0; j < cap && printed < 60; ) {
 					uint32_t hdr = w[j];
 					uint32_t kind = hdr >> 28;
 					if (kind == 4) {
 						uint32_t cnt = hdr & 0x7fu;
 						uint32_t rg = (hdr >> 8) & 0x3ffffu;
 						if (j + 1 + cnt > cap) break;
-						// Report 64-bit address regs that are zero (excluding unused MRT/PVT)
-						if (cnt == 2 && w[j + 1] == 0 && w[j + 2] == 0 &&
-						    (rg == 0xa010 || rg == 0xb302 || rg == 0xb180 || rg == 0xab1e ||
-						     rg == 0xa9e6 || rg == 0xa9e8 || rg == 0x9e70 || rg == 0x8874 || rg == 0x8884)) {
-							darwin_tl("DarwinGPU:   [%u] ZERO reg %#x (cnt=2)\n", j, rg);
+						bool near_far = false;
+						if (far != 0 && cnt >= 2) {
+							for (uint32_t k = 0; k + 1 < cnt; k++) {
+								uint64_t va = ((uint64_t)w[j + 2 + k] << 32) | w[j + 1 + k];
+								if (va >= (far > 0x40000 ? far - 0x40000 : 0) && va <= far + 0x40000) {
+									near_far = true;
+									break;
+								}
+							}
+						}
+						if (near_far || (j >= stop_lo && j <= stop_hi)) {
+							darwin_tl("DarwinGPU:   [%u] pkt4 reg=%#x cnt=%u: %08x %08x %08x %08x\n",
+							    j, rg, cnt, cnt > 0 ? w[j + 1] : 0, cnt > 1 ? w[j + 2] : 0,
+							    cnt > 2 ? w[j + 3] : 0, cnt > 3 ? w[j + 4] : 0);
 							printed++;
 						}
 						j += 1 + cnt;
@@ -1131,22 +1154,19 @@ DarwinGPUUserClient::says(uint64_t address, const char * which)
 						uint32_t cnt = hdr & 0x3fffu;
 						uint32_t op = (hdr >> 16) & 0x7fu;
 						if (j + 1 + cnt > cap) break;
-						if (op == 0x32 || op == 0x34 || op == 0x36 || op == 0x3f || op == 0x75 || op == 0x3c || op == 0x46 || op == 0x43) {
-							uint32_t p0 = cnt > 0 ? w[j + 1] : 0;
-							uint32_t p1 = cnt > 1 ? w[j + 2] : 0;
-							uint32_t p2 = cnt > 2 ? w[j + 3] : 0;
-							uint32_t p3 = cnt > 3 ? w[j + 4] : 0;
-							bool interesting = (op == 0x3f || op == 0x75 || op == 0x3c || op == 0x43);
-							if ((op == 0x32 || op == 0x34 || op == 0x36) && cnt >= 3) {
-								// SS6_INDIRECT is (p0 >> 16) & 3 == 2 (or != 0)
-								if (((p0 >> 16) & 3u) != 0 && p1 == 0 && p2 == 0) interesting = true;
-							}
-							if (op == 0x46 && cnt == 4 && p1 == 0 && p2 == 0) interesting = true;
-							if (interesting) {
-								darwin_tl("DarwinGPU:   [%u] pkt7 op=%#x cnt=%u: %08x %08x %08x %08x\n",
-								    j, op, cnt, p0, p1, p2, p3);
-								printed++;
-							}
+						uint32_t p0 = cnt > 0 ? w[j + 1] : 0;
+						uint32_t p1 = cnt > 1 ? w[j + 2] : 0;
+						uint32_t p2 = cnt > 2 ? w[j + 3] : 0;
+						uint32_t p3 = cnt > 3 ? w[j + 4] : 0;
+						bool near_far = false;
+						if (far != 0 && cnt >= 3) {
+							uint64_t va = ((uint64_t)p2 << 32) | p1;
+							if (va >= (far > 0x40000 ? far - 0x40000 : 0) && va <= far + 0x40000) near_far = true;
+						}
+						if (near_far || (j >= stop_lo && j <= stop_hi)) {
+							darwin_tl("DarwinGPU:   [%u] pkt7 op=%#x cnt=%u: %08x %08x %08x %08x\n",
+							    j, op, cnt, p0, p1, p2, p3);
+							printed++;
 						}
 						j += 1 + cnt;
 					} else {
@@ -1164,6 +1184,49 @@ DarwinGPUUserClient::says(uint64_t address, const char * which)
 	return false;
 }
 
+bool
+DarwinGPUUserClient::saysFar(uint64_t far)
+{
+	for (uint32_t j = 0; fBuffers != NULL && j < GPU_BUFFERS; j++) {
+		const struct gpu_buffer * b = &fBuffers[j];
+		if (b->memory == NULL || b->address == 0) continue;
+		uint64_t span = (b->size + 0xffffull) & ~0xffffull;
+		if (far >= b->address && far < b->address + span) {
+			uint64_t last_nz = 0;
+			IOMemoryMap * mp = b->memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+			if (mp != NULL) {
+				const uint32_t * p = (const uint32_t *)mp->getVirtualAddress();
+				uint64_t nw = b->size / 4;
+				for (uint64_t k = nw; k > 0; k--) {
+					if (p[k - 1] != 0) {
+						last_nz = (k - 1) * 4;
+						break;
+					}
+				}
+				mp->release();
+			}
+			darwin_tl("DarwinGPU: far %#llx is in %s's (pid %d) live buf %u: base=%#llx mapped=%#llx span=%#llx off=%#llx last_nz=%#llx surf=%d\n",
+			    (unsigned long long)far, fName, fPid, j + 1,
+			    (unsigned long long)b->address, (unsigned long long)b->size, (unsigned long long)span,
+			    (unsigned long long)(far - b->address), (unsigned long long)last_nz, b->surface != NULL ? 1 : 0);
+			return true;
+		}
+	}
+	for (uint32_t j = 0; fLeft != NULL && j < fLeftCount; j++) {
+		const struct gpu_left * l = &fLeft[j];
+		if (l->memory == NULL || l->address == 0) continue;
+		uint64_t span = (l->size + 0xffffull) & ~0xffffull;
+		if (far >= l->address && far < l->address + span) {
+			darwin_tl("DarwinGPU: far %#llx is in %s's (pid %d) LEFT buf %u: base=%#llx mapped=%#llx span=%#llx off=%#llx fence=%u\n",
+			    (unsigned long long)far, fName, fPid, j + 1,
+			    (unsigned long long)l->address, (unsigned long long)l->size, (unsigned long long)span,
+			    (unsigned long long)(far - l->address), l->fence);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 gpuSayWhose(void)
 {
@@ -1171,6 +1234,16 @@ gpuSayWhose(void)
 	static const char * const which[2] = { "the first command buffer", "the second command buffer" };
 
 	darwin_gpu_ib(ib);
+	uint64_t far = darwin_gpu_last_far();
+	if (far != 0) {
+		bool found = false;
+		for (unsigned i = 0; i < GPU_CLIENTS && !found; i++) {
+			found = gGPUClients[i] != NULL && gGPUClients[i]->saysFar(far);
+		}
+		if (!found) {
+			darwin_tl("DarwinGPU: far %#llx is in NO client's live or left buffers\n", (unsigned long long)far);
+		}
+	}
 	for (unsigned k = 0; k < 2; k++) {
 		bool said = false;
 
@@ -1254,7 +1327,9 @@ DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	fBufferCount--;
 	fBufferBytes -= b->size;
 
-	bool busy = darwin_gpu_ready() && b->fence != 0 && !darwin_gpu_done(b->fence);
+	uint32_t last = darwin_gpu_ready() ? darwin_gpu_last() : 0;
+	uint32_t waitFence = (last != 0 && !darwin_gpu_done(last)) ? last : b->fence;
+	bool busy = darwin_gpu_ready() && waitFence != 0 && !darwin_gpu_done(waitFence);
 
 	if (busy && fLeftCount == fLeftRoom) {
 		reap();                                 /* (those the GPU is done with by now make room first) */
@@ -1285,7 +1360,7 @@ DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		left->client = b->client;
 		left->address = b->address;
 		left->size = b->size;
-		left->fence = b->fence;
+		left->fence = waitFence;
 		left->flags = b->flags;
 	} else {
 		if (busy) {
