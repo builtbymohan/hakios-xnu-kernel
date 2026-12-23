@@ -1584,7 +1584,21 @@ step_header(void)
 				memcpy((void *)dpage, dmdt, dsize);
 				darwin_cache_flush(dpage, dpage + PAGE_SIZE);
 				settle();
-				dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, kvtophys(dpage), 0, 0, &danswer);
+				uint64_t dphys = kvtophys(dpage);
+				printf("mpss: %u: dtb buf phys=%#llx sz=%llu magic=%08x %08x %08x %08x\n", step, dphys, dsize,
+				    *(uint32_t *)dpage, *((uint32_t *)dpage + 1), *((uint32_t *)dpage + 2), *((uint32_t *)dpage + 3));
+				/* Stage dtb metadata in 32-bit q6_mpss_dtb_region tail (0x98970000); TZ rejects >0x900000000 */
+				uint64_t stage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - 0x10000ull;
+				volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+				if (stage != NULL) {
+					for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
+					settle();
+					dr = scm("to take the modem dtb header (32-bit stage)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &danswer);
+					printf("mpss: %u: dtb init(stage %#llx) ret=%d ans=%#llx\n", step, stage_phys, dr, danswer);
+					ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
+				} else {
+					dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, dphys, 0, 0, &danswer);
+				}
 				kmem_free(kernel_map, dpage, PAGE_SIZE);
 				printf("mpss: %u: dtb init pas=%#x result %d answer %#llx\n", step, pas_mpss_dtb, dr, danswer);
 				if (dr == 0 && danswer == 0) {
@@ -1595,7 +1609,9 @@ step_header(void)
 						if (ddst != NULL) {
 							for (uint64_t i = 0; i < bsize; i++) ddst[i] = db01[i];
 							settle();
-							printf("mpss: %u: dtb segment %llu bytes at %#x, first word %#x\n", step, bsize, mpss_dtb_memory, *(volatile uint32_t *)ddst);
+							uint32_t last_w = (bsize >= 4) ? *(volatile uint32_t *)(ddst + bsize - 4) : 0;
+							printf("mpss: %u: dtb segment %llu bytes at %#x, first=%#x last=%#x\n", step, bsize, mpss_dtb_memory,
+							    *(volatile uint32_t *)ddst, last_w);
 							ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
 							dr = scm("to authenticate the modem dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &danswer);
 							printf("mpss: %u: dtb auth result %d answer %#llx\n", step, dr, danswer);
@@ -1623,7 +1639,23 @@ step_header(void)
 	memcpy((void *)page, image.header, image.header_size);
 	darwin_cache_flush(page, page + PAGE_SIZE);
 	settle();
-	result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, kvtophys(page), 0, 0, &answer);
+	uint64_t mphys = kvtophys(page);
+	if (mphys >= 0x900000000ull && mpss_memory != 0 && MPSS_MEMORY_SIZE >= 0x10000u) {
+		/* Stage modem header in 32-bit tail of mpss_region (BSS area) because TZ rejects >0x900000000 */
+		uint64_t mstage_phys = (uint64_t)mpss_memory + MPSS_MEMORY_SIZE - 0x10000ull;
+		volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+		if (mstage != NULL) {
+			for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < image.header_size) ? image.header[i] : 0;
+			settle();
+			result = scm("to take the modem's header (32-bit stage)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mstage_phys, 0, 0, &answer);
+			printf("mpss: %u: modem init(stage %#llx) ret=%d ans=%#llx\n", step, mstage_phys, result, answer);
+			ml_io_unmap((vm_offset_t)mstage, PAGE_SIZE);
+		} else {
+			result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mphys, 0, 0, &answer);
+		}
+	} else {
+		result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mphys, 0, 0, &answer);
+	}
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
