@@ -1047,20 +1047,27 @@ darwin_apple80211_event(enum darwin_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
-	case DARWIN_STA_JOIN_DONE:
+	case DARWIN_STA_JOIN_DONE: {
 		/*
 		 * Only the end of a join Darwin asked for is its outcome: one the kernel asked for itself (its own network, as
 		 * the radio comes on, after it was lost, or after Darwin's join failed) would be taken for that of Darwin's,
 		 * as joined when it failed. Darwin hears of those by the link's events.
+		 *
+		 * IO80211's association-done handler parses ten 0x34-byte sub-state records and four trailing fields
+		 * (0x21c bytes in all), and reads the outcome through a get of the join result. An empty event left it
+		 * reading past its buffer and reporting a failed join; the zeroed records make it ask for the result.
 		 */
+		uint8_t done[0x21c] = { 0 };
+
 		if (!darwin_sta_join_by_darwin()) {
 			break;
 		}
 		lck_mtx_lock(&apple80211_lock);
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		post(EVENT_ASSOC_DONE, done, sizeof(done));
 		break;
+	}
 	case DARWIN_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */

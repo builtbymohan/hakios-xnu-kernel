@@ -21,6 +21,12 @@
  * whose framework is loaded later (a Control Center module's) is looked for again once an image is loaded, on the
  * main queue: the Objective-C runtime tells of a new image with its own lock held, and looking a class up takes it.
  *
+ * Control Center's brightness slider is another path: its DisplayModule (CCUIDisplayModuleViewController, in
+ * SpringBoard) sets the panel through BackBoardServices (BKSDisplayBrightnessSet, not BrightnessSystem), and that
+ * module lives in the dyld shared cache, where dyld interposition does not reach. Its _setBacklightLevel:,
+ * _backlightLevel and _canAdjustBrightness are replaced instead, and its _sliderPresentationValueDidChange: as
+ * well: the kernel's backlight is written and read as it is above, and the module's own calls still happen.
+ *
  * Boot-arg bl_trace=1: every key set or asked for through these methods, with its value, on standard error
  * (to find the keys of a newer Darwin).
  */
@@ -36,6 +42,9 @@
 
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
+typedef void (*level_set_fn)(id, SEL, float);
+typedef float (*level_get_fn)(id, SEL);
+typedef void (*slider_fn)(id, SEL, id);
 
 /* the four classes: client/server and their Internal counterparts (Control Center uses Internal in iOS 27) */
 enum { CLIENT, SERVER, CLIENT_INT, SERVER_INT, CLASSES };
@@ -68,6 +77,36 @@ static bool
 write_value(const char *name, int value)
 {
 	return sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0;
+}
+
+/*
+ * a brightness 0..1 to the kernel's level 0..1000 (kept to 0..1 as a double, before it is made an integer: one
+ * out of an int's range does not convert, and a NaN, which no comparison keeps out, became level 0 -- a dark
+ * panel -- on this processor)
+ */
+static void
+set_level(double number)
+{
+	if (!(number == number)) {
+		return;
+	}
+	number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
+	write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
+}
+
+/* the light on the panel now (hw.backlight.shown under automatic brightness) as 0..1; false if not read */
+static bool
+shown_level(double *out)
+{
+	int automatic = 0;
+	int value;
+
+	read_value("hw.backlight.auto", &automatic);
+	if (!read_value(automatic ? "hw.backlight.shown" : "hw.backlight.level", &value)) {
+		return false;
+	}
+	*out = (double)value / 1000.0;
+	return true;
 }
 
 /* a number or a boolean, as a double; false if it is neither */
@@ -149,15 +188,7 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 				return;
 			}
 		}
-		/*
-		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
-		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
-		 */
-		if (!(number == number)) {
-			return;
-		}
-		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
-		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
+		set_level(number);
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
 		if (!number_of(value, &number)) {
 			return;
@@ -173,14 +204,13 @@ from_kernel(CFTypeRef key)
 	int value;
 
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
-		int automatic = 0;
+		double number;
 		float level;
 
-		if (!read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
-		    &value)) {
+		if (!shown_level(&number)) {
 			return NULL;
 		}
-		level = (float)value / 1000.0f;
+		level = (float)number;
 		return CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
 	}
 	if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
@@ -289,6 +319,143 @@ hook(int which)
 	say(line);
 }
 
+/*
+ * Control Center's brightness module (CCUIDisplayModuleViewController, in SpringBoard): its slider uses
+ * BackBoardServices, not BrightnessSystem. _setBacklightLevel: is given 0..1; _backlightLevel is what the slider
+ * is put at; _canAdjustBrightness says whether it can be moved; _sliderPresentationValueDidChange: is the slider's
+ * action, gated on a transaction (BKSDisplayBrightnessTransactionCreate) by the original, so it is taken too.
+ */
+static bool display_looked;
+static level_set_fn original_level_set;
+static level_get_fn original_level_get;
+static slider_fn original_slider_changed;
+static SEL presentation_value_sel;
+
+static void
+display_set_level(id self, SEL selector, float level)
+{
+	if (trace) {
+		char line[160];
+
+		snprintf(line, sizeof(line), "darwin-brightness: %s: CCUIDisplayModuleViewController set level %g\n", process,
+		    (double)level);
+		say(line);
+	}
+	set_level(level);
+	if (original_level_set != NULL) {
+		original_level_set(self, selector, level);
+	}
+}
+
+static float
+display_level(id self, SEL selector)
+{
+	double number;
+
+	if (shown_level(&number)) {
+		if (trace) {
+			char line[160];
+
+			snprintf(line, sizeof(line), "darwin-brightness: %s: CCUIDisplayModuleViewController level %g\n", process,
+			    number);
+			say(line);
+		}
+		return (float)number;
+	}
+	return original_level_get != NULL ? original_level_get(self, selector) : 0.0f;
+}
+
+static void
+display_slider_changed(id self, SEL selector, id slider)
+{
+	if (slider != nil && presentation_value_sel != NULL &&
+	    ((signed char (*)(id, SEL, SEL))objc_msgSend)(slider, sel_registerName("respondsToSelector:"), presentation_value_sel)) {
+		float level = ((float (*)(id, SEL))objc_msgSend)(slider, presentation_value_sel);
+
+		if (trace) {
+			char line[160];
+
+			snprintf(line, sizeof(line), "darwin-brightness: %s: CCUIDisplayModuleViewController slider %g\n", process,
+			    (double)level);
+			say(line);
+		}
+		set_level(level);
+	}
+	if (original_slider_changed != NULL) {
+		original_slider_changed(self, selector, slider);
+	}
+}
+
+static signed char
+display_can_adjust(id self __attribute__((unused)), SEL selector __attribute__((unused)))
+{
+	return 1;
+}
+
+static void
+hook_display(void)
+{
+	Class cls;
+	Method set, get, adjust, slider;
+	char set_types[32] = "?", get_types[32] = "?", adjust_types[32] = "?", slider_types[32] = "?", line[256];
+	bool set_ours = false, get_ours = false, adjust_ours = false, slider_ours = false;
+
+	if (__atomic_load_n(&display_looked, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	cls = objc_getClass("CCUIDisplayModuleViewController");
+	if (cls == NULL) {
+		return;
+	}
+	__atomic_store_n(&display_looked, true, __ATOMIC_RELEASE);
+	set = class_getInstanceMethod(cls, sel_registerName("_setBacklightLevel:"));
+	if (set != NULL && types_of(set, set_types, sizeof(set_types)) && strcmp(set_types, "v@:f") == 0) {
+		IMP cur = method_getImplementation(set);
+
+		if (cur != (IMP)display_set_level) {
+			original_level_set = (level_set_fn)cur;
+			method_setImplementation(set, (IMP)display_set_level);
+		}
+		set_ours = true;
+	}
+	get = class_getInstanceMethod(cls, sel_registerName("_backlightLevel"));
+	if (get != NULL && types_of(get, get_types, sizeof(get_types)) && strcmp(get_types, "f@:") == 0) {
+		IMP cur = method_getImplementation(get);
+
+		if (cur != (IMP)display_level) {
+			original_level_get = (level_get_fn)cur;
+			method_setImplementation(get, (IMP)display_level);
+		}
+		get_ours = true;
+	}
+	adjust = class_getInstanceMethod(cls, sel_registerName("_canAdjustBrightness"));
+	if (adjust != NULL && types_of(adjust, adjust_types, sizeof(adjust_types)) &&
+	    (strcmp(adjust_types, "B@:") == 0 || strcmp(adjust_types, "c@:") == 0)) {
+		IMP cur = method_getImplementation(adjust);
+
+		if (cur != (IMP)display_can_adjust) {
+			method_setImplementation(adjust, (IMP)display_can_adjust);
+		}
+		adjust_ours = true;
+	}
+	slider = class_getInstanceMethod(cls, sel_registerName("_sliderPresentationValueDidChange:"));
+	if (slider != NULL && types_of(slider, slider_types, sizeof(slider_types)) && strcmp(slider_types, "v@:@") == 0) {
+		IMP cur = method_getImplementation(slider);
+
+		presentation_value_sel = sel_registerName("presentationValue");
+		if (cur != (IMP)display_slider_changed) {
+			original_slider_changed = (slider_fn)cur;
+			method_setImplementation(slider, (IMP)display_slider_changed);
+		}
+		slider_ours = true;
+	}
+	snprintf(line, sizeof(line),
+	    "darwin-brightness: %s: CCUIDisplayModuleViewController: set %s (%s), level %s (%s), adjust %s (%s), slider %s (%s)\n",
+	    process, set_ours ? "ours" : "LEFT ALONE", set_types, get_ours ? "ours" : "LEFT ALONE", get_types,
+	    adjust_ours ? "ours" : "LEFT ALONE", adjust_types, slider_ours ? "ours" : "LEFT ALONE", slider_types);
+	say(line);
+}
+
 static bool hook_queued;                /* a look on the main queue is asked for and has not begun */
 
 static void
@@ -298,6 +465,7 @@ hook_late(void *context __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_display();
 }
 
 /*
@@ -313,6 +481,7 @@ image_loaded(const struct mach_header *header __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		wanted = wanted || !__atomic_load_n(&looked[which], __ATOMIC_ACQUIRE);
 	}
+	wanted = wanted || !__atomic_load_n(&display_looked, __ATOMIC_ACQUIRE);
 	if (wanted && !__atomic_exchange_n(&hook_queued, true, __ATOMIC_SEQ_CST)) {
 		dispatch_async_f(dispatch_get_main_queue(), NULL, hook_late);
 	}
@@ -350,5 +519,6 @@ brightness_init(void)
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_display();
 	objc_addLoadImageFunc(image_loaded);
 }

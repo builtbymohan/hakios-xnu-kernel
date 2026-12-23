@@ -1175,14 +1175,31 @@ apfs_w_queues_full(struct apfs_w *w)
 		if (limit == 0) {
 			continue;
 		}
-		/*
-		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
-		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
+		if (q == APFS_SFQ_IP) {
+			/*
+			 * Only the chunk bitmaps and chunk-info blocks changed in this transaction move at the commit, and
+			 * each old one becomes a record in the internal pool's queue. Only those, not every chunk of the
+			 * container: the queue's tree is tiny (a few nodes), so counting them all made it always full.
+			 */
+			extra = 16;     /* (room for the next operation) */
+			for (uint64_t c = 0; c < w->chunk_count; c++) {
+				struct apfs_wblk *bm = w->chunk_bm[c];
+
+				if (bm != NULL && bm->dirty && bm->addr != 0) {
+					extra++;
+				}
+			}
+			for (uint32_t c = 0; c < w->cib_count; c++) {
+				if (w->cib[c].dirty) {
+					extra++;
+				}
+			}
+		} else {
+			/* (the old blocks of what is written anew: a margin) */
+			extra = 512;
+		}
 		need = (w->fq[q].count + extra + per - 1) / per;
-		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
+		if (need > (limit + 1) / 2) {
 			return true;
 		}
 	}
