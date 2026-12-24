@@ -1515,72 +1515,6 @@ step_header(void)
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
-	if (mpss_dtb_memory != 0) {
-		/* Diagnostic: check SCM_PAS_IS_SUPPORTED (2, 7) for adsp(1), modem(4), mpss_dtb(0x26/0x22) */
-		static const uint32_t probe_ids[] = { 1u, 4u, 0x22u, 0x24u, 0x26u, 0x2au };
-		for (unsigned k = 0; k < sizeof(probe_ids) / sizeof(probe_ids[0]); k++) {
-			uint64_t sans = ~0ull;
-			int32_t sr = scm("pas supported?", SCM_CALL(2, 7), SCM_ONE_VALUE, probe_ids[k], 0, 0, 0, &sans);
-			printf("mpss: %u: PAS_IS_SUPPORTED(%#x) -> ret=%d ans=%#llx\n", step, probe_ids[k], sr, sans);
-		}
-		uint64_t dsize = 0, bsize = 0, danswer = ~0ull;
-		uint8_t down = 0, bown = 0;
-		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
-		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
-		if (dmdt != NULL && db01 != NULL && dsize <= PAGE_SIZE && bsize <= mpss_dtb_size) {
-			vm_offset_t dpage = 0;
-			int32_t dr;
-			if (kmem_alloc(kernel_map, &dpage, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
-				memcpy((void *)dpage, dmdt, dsize);
-				darwin_cache_flush(dpage, dpage + PAGE_SIZE);
-				settle();
-				uint64_t dphys = kvtophys(dpage);
-				printf("mpss: %u: dtb buf phys=%#llx sz=%llu magic=%08x %08x %08x %08x\n", step, dphys, dsize,
-				    *(uint32_t *)dpage, *((uint32_t *)dpage + 1), *((uint32_t *)dpage + 2), *((uint32_t *)dpage + 3));
-				/* Stage dtb metadata in 32-bit q6_mpss_dtb_region tail (0x98970000); TZ rejects >0x900000000 */
-				uint64_t stage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - 0x10000ull;
-				volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
-				if (stage != NULL) {
-					for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
-					settle();
-					dr = scm("to take the modem dtb header (32-bit stage)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &danswer);
-					printf("mpss: %u: dtb init(stage %#llx) ret=%d ans=%#llx\n", step, stage_phys, dr, danswer);
-					ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
-				} else {
-					dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, dphys, 0, 0, &danswer);
-				}
-				kmem_free(kernel_map, dpage, PAGE_SIZE);
-				printf("mpss: %u: dtb init pas=%#x result %d answer %#llx\n", step, pas_mpss_dtb, dr, danswer);
-				if (dr == 0 && danswer == 0) {
-					dr = scm("where the modem dtb will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss_dtb, mpss_dtb_memory, mpss_dtb_size, 0, &danswer);
-					printf("mpss: %u: dtb mem_setup %#x+%#x result %d answer %#llx\n", step, mpss_dtb_memory, mpss_dtb_size, dr, danswer);
-					if (dr == 0 && danswer == 0) {
-						volatile uint8_t *ddst = (volatile uint8_t *)ml_io_map_unmappable(mpss_dtb_memory, mpss_dtb_size, VM_WIMG_WCOMB);
-						if (ddst != NULL) {
-							for (uint64_t i = 0; i < bsize; i++) ddst[i] = db01[i];
-							settle();
-							uint32_t last_w = (bsize >= 4) ? *(volatile uint32_t *)(ddst + bsize - 4) : 0;
-							printf("mpss: %u: dtb segment %llu bytes at %#x, first=%#x last=%#x\n", step, bsize, mpss_dtb_memory,
-							    *(volatile uint32_t *)ddst, last_w);
-							ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
-							dr = scm("to authenticate the modem dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &danswer);
-							printf("mpss: %u: dtb auth result %d answer %#llx\n", step, dr, danswer);
-						}
-					}
-				}
-			}
-		} else {
-			printf("mpss: %u: modem_dtb missing or oversized (mdt=%llu b01=%llu limit=%#x)\n", step, dsize, bsize, mpss_dtb_size);
-		}
-		if (dmdt != NULL && down != 0) {
-			void *p = (void *)(uintptr_t)dmdt;
-			kfree_data(p, dsize);
-		}
-		if (db01 != NULL && bown != 0) {
-			void *p = (void *)(uintptr_t)db01;
-			kfree_data(p, bsize);
-		}
-	}
 	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("mpss: %u: no memory\n", step);
@@ -1591,8 +1525,8 @@ step_header(void)
 	settle();
 	uint64_t mphys = kvtophys(page);
 	if (mphys >= 0x900000000ull && mpss_dtb_memory != 0 && mpss_dtb_size >= 0x20000u) {
-		/* Stage modem header in 32-bit q6_mpss_dtb_region tail (0x98960000), outside mpss_region so step_image() never overwrites an XPU-locked metadata page */
-		uint64_t mstage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - 0x20000ull;
+		/* Stage modem header in clean 32-bit nomap dsm_partition_1_region (0x86b10000) */
+		uint64_t mstage_phys = 0x86b10000ull;
 		volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 		if (mstage != NULL) {
 			for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < image.header_size) ? image.header[i] : 0;
@@ -2601,6 +2535,55 @@ step_start(void)
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
 		return false;
+	}
+	if (mpss_dtb_memory != 0) {
+		/* Atomic modem_dtb sequence after rails+AOP, matching adsp.c:1466-1500 */
+		uint64_t dsize = 0, bsize = 0, dans = ~0ull;
+		uint8_t down = 0, bown = 0;
+		int32_t dr = -1;
+		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
+		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
+		if (dmdt != NULL && db01 != NULL && dsize <= PAGE_SIZE && bsize <= mpss_dtb_size) {
+			uint64_t stage_phys = 0x86b00000ull;
+			volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+			if (stage != NULL) {
+				for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
+				settle();
+				dr = scm("to take the modem dtb header (atomic step 7)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
+				printf("mpss: %u: dtb init(0x86b00000) ret=%d ans=%#llx\n", step, dr, dans);
+				ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
+			}
+			if (dr == 0 && dans == 0) {
+				dr = scm("where the modem dtb will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss_dtb, mpss_dtb_memory, mpss_dtb_size, 0, &dans);
+				printf("mpss: %u: dtb mem_setup ret=%d ans=%#llx\n", step, dr, dans);
+			}
+			if (dr == 0 && dans == 0) {
+				volatile uint8_t *ddst = (volatile uint8_t *)ml_io_map_unmappable(mpss_dtb_memory, mpss_dtb_size, VM_WIMG_WCOMB);
+				if (ddst != NULL) {
+					for (uint64_t i = 0; i < bsize; i++) ddst[i] = db01[i];
+					settle();
+					uint64_t dwrong = 0;
+					for (uint64_t i = 0; i < bsize; i++) dwrong += (ddst[i] != db01[i]);
+					printf("mpss: %u: dtb segment %llu bytes at %#x wrong=%llu\n", step, bsize, mpss_dtb_memory, dwrong);
+					ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
+					dr = scm("to authenticate the modem dtb (atomic step 7)", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
+					printf("mpss: %u: dtb auth (atomic step 7) ret=%d ans=%#llx\n", step, dr, dans);
+				} else {
+					dr = -1;
+				}
+			}
+		} else {
+			printf("mpss: %u: modem_dtb missing or oversized\n", step);
+		}
+		if (dmdt != NULL && down != 0) { void *p = (void *)(uintptr_t)dmdt; kfree_data(p, dsize); }
+		if (db01 != NULL && bown != 0) { void *p = (void *)(uintptr_t)db01; kfree_data(p, bsize); }
+		if (dr != 0 || dans != 0) {
+			printf("mpss: %u: stopping before modem AUTH_AND_RESET so the phone stays up\n", step);
+			rails(0);
+			rails_asked = false;
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		}
 	}
 	result = scm("to authenticate the modem's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss, 0, 0, 0,
 	    &answer);
