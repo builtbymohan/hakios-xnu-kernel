@@ -1514,6 +1514,10 @@ step_header(void)
 	} else {
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
+	if (mpss_dtb_memory != 0) {
+		printf("mpss: %u: deferring modem PAS init/mem_setup to atomic step 7 (after modem_dtb auth)\n", step);
+		return true;
+	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -2525,19 +2529,8 @@ step_start(void)
 	} else if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
 	}
-	if (!rails(384)) {
-		lck_mtx_unlock(&dsp_lock);
-		return false;
-	}
-	rails_asked = true;
-	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
-		rails(0);
-		rails_asked = false;
-		lck_mtx_unlock(&dsp_lock);
-		return false;
-	}
 	if (mpss_dtb_memory != 0) {
-		/* Atomic modem_dtb sequence after rails+AOP, matching adsp.c:1466-1500 */
+		/* Run atomic modem_dtb(0x26) then modem(0x4) init+mem_setup BEFORE rails+AOP */
 		uint64_t dsize = 0, bsize = 0, dans = ~0ull;
 		uint8_t down = 0, bown = 0;
 		int32_t dr = -1;
@@ -2549,8 +2542,8 @@ step_start(void)
 			if (stage != NULL) {
 				for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
 				settle();
-				dr = scm("to take the modem dtb header (atomic step 7)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
-				printf("mpss: %u: dtb init(0x86b00000) ret=%d ans=%#llx\n", step, dr, dans);
+				dr = scm("to take the modem dtb header (before rails+AOP)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
+				printf("mpss: %u: dtb init(0x86b00000 pre-rails) ret=%d ans=%#llx\n", step, dr, dans);
 				ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
 			}
 			if (dr == 0 && dans == 0) {
@@ -2566,8 +2559,8 @@ step_start(void)
 					for (uint64_t i = 0; i < bsize; i++) dwrong += (ddst[i] != db01[i]);
 					printf("mpss: %u: dtb segment %llu bytes at %#x wrong=%llu\n", step, bsize, mpss_dtb_memory, dwrong);
 					ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
-					dr = scm("to authenticate the modem dtb (atomic step 7)", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
-					printf("mpss: %u: dtb auth (atomic step 7) ret=%d ans=%#llx\n", step, dr, dans);
+					dr = scm("to authenticate the modem dtb (pre-rails)", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
+					printf("mpss: %u: dtb auth (pre-rails) ret=%d ans=%#llx\n", step, dr, dans);
 				} else {
 					dr = -1;
 				}
@@ -2578,13 +2571,56 @@ step_start(void)
 		if (dmdt != NULL && down != 0) { void *p = (void *)(uintptr_t)dmdt; kfree_data(p, dsize); }
 		if (db01 != NULL && bown != 0) { void *p = (void *)(uintptr_t)db01; kfree_data(p, bsize); }
 		if (dr != 0 || dans != 0) {
-			printf("mpss: %u: stopping before modem AUTH_AND_RESET so the phone stays up\n", step);
-			rails(0);
-			rails_asked = false;
+			printf("mpss: %u: pre-rails dtb auth failed, stopping safely\n", step);
 			lck_mtx_unlock(&dsp_lock);
 			return false;
 		}
+		/* Now init+mem_setup modem(0x4) cleanly (reload modem.mdt because Step 5 called image_forget()!) */
+		{
+			uint64_t msize = 0, mans = ~0ull;
+			uint8_t mown = 0;
+			int32_t mr = -1;
+			const uint8_t *mmdt = image_file("modem.mdt", &msize, &mown);
+			if (mmdt != NULL && msize <= PAGE_SIZE) {
+				uint64_t mstage_phys = 0x86b10000ull;
+				volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+				if (mstage != NULL) {
+					for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < msize) ? mmdt[i] : 0;
+					settle();
+					printf("mpss: %u: modem.mdt reloaded sz=%llu magic=%08x\n", step, msize, *(volatile uint32_t *)mstage);
+					mr = scm("to init modem header (atomic step 7)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mstage_phys, 0, 0, &mans);
+					printf("mpss: %u: modem init(0x86b10000) ret=%d ans=%#llx\n", step, mr, mans);
+					ml_io_unmap((vm_offset_t)mstage, PAGE_SIZE);
+				}
+			} else {
+				printf("mpss: %u: modem.mdt reload failed (sz=%llu)\n", step, msize);
+			}
+			if (mmdt != NULL && mown != 0) { void *p = (void *)(uintptr_t)mmdt; kfree_data(p, msize); }
+			if (mr == 0 && mans == 0) {
+				mr = scm("to setup modem memory (atomic step 7)", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, MPSS_MEMORY_SIZE, 0, &mans);
+				printf("mpss: %u: modem mem_setup ret=%d ans=%#llx\n", step, mr, mans);
+			}
+			if (mr != 0 || mans != 0) {
+				printf("mpss: %u: atomic modem init/mem_setup failed, stopping safely\n", step);
+				lck_mtx_unlock(&dsp_lock);
+				return false;
+			}
+		}
 	}
+	if (!rails(384)) {
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	rails_asked = true;
+	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}") &&
+	    !(mailbox_send("{class: image, res: load_state, name: modem, val: off}") &&
+	      mailbox_send("{class: image, res: load_state, name: modem, val: on}"))) {
+		rails(0);
+		rails_asked = false;
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	hold();
 	result = scm("to authenticate the modem's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss, 0, 0, 0,
 	    &answer);
 	doorbell.since = started = now_us();
