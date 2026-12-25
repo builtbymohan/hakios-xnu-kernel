@@ -985,7 +985,14 @@ rpmh_command(const char *name, uint32_t value)
 		return false;
 	}
 	need(&rsc);
-	lck_mtx_lock(&darwin_rsc_lock);
+	if (leaving) {
+		if (!lck_mtx_try_lock(&darwin_rsc_lock)) {
+			printf("mpss: %u: the sequencer's lock is held: %s is not asked\n", step, name);
+			return false;
+		}
+	} else {
+		lck_mtx_lock(&darwin_rsc_lock);
+	}
 	printf("mpss: %u: about to ask RPMh, through TCS %u, for %s (%#x) = %#x\n", step, RPMH_TCS, name, address, value);
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for %s = %#x", step, name, value);
 	hold();
@@ -999,6 +1006,162 @@ rpmh_command(const char *name, uint32_t value)
 }
 
 #define BCM_VOTE(on, vote)      (1u << 30 | (uint32_t)(on) << 29 | ((vote) & 0x3fffu))
+#define BCM_TCS(commit, x, y) \
+	(((commit) ? 1u << 30 : 0) | (((x) != 0 || (y) != 0) ? 1u << 29 : 0) | \
+	 (((uint32_t)(x) & 0x3fffu) << 14) | ((uint32_t)(y) & 0x3fffu))
+
+struct mpss_bcm {
+	const char *name;
+	uint32_t address;
+	uint32_t unit;
+	uint16_t width;
+	uint8_t vcd;
+	uint32_t x, y;
+};
+
+static bool
+mpss_bcm_lookup(struct mpss_bcm *b, const char *name, bool enable_mask)
+{
+	char id[8] = { 0 };
+
+	b->name = name;
+	b->address = 0;
+	b->x = b->y = 0;
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(cmd_db_phys, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	}
+	if (!(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c)) {
+		printf("mpss: %u: the boot loader's command database is not there\n", step);
+		return false;
+	}
+	strlcpy(id, name, sizeof(id));
+	for (unsigned s = 0; s < 8; s++) {
+		const struct cmd_db_slave *slave = &cmd_db->slave[s];
+		const struct cmd_db_entry *entry;
+
+		if (slave->id != 5 || slave->id == 0 || slave->count > 512) {
+			continue;
+		}
+		entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+		for (unsigned i = 0; i < slave->count; i++) {
+			const uint8_t *data;
+
+			if (memcmp(entry[i].id, id, sizeof(id)) != 0) {
+				continue;
+			}
+			if ((unsigned)slave->data_offset + entry[i].offset + entry[i].length > CMD_DB_SIZE - 0x1000) {
+				return false;
+			}
+			data = cmd_db->data + slave->data_offset + entry[i].offset;
+			if (entry[i].length < 7) {
+				printf("mpss: %u: bus clock manager %s has no data of its own\n", step, name);
+				return false;
+			}
+			b->unit = (uint32_t)data[0] | (uint32_t)data[1] << 8 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
+			b->width = (uint16_t)(data[4] | data[5] << 8);
+			b->vcd = data[6];
+			if (b->unit == 0 || (b->width == 0 && !enable_mask)) {
+				printf("mpss: %u: bus clock manager %s has unit %u, width %u\n", step, name, b->unit, b->width);
+				return false;
+			}
+			b->address = entry[i].address;
+			return true;
+		}
+	}
+	printf("mpss: %u: RPMh has no bus clock manager \"%s\"\n", step, name);
+	return false;
+}
+
+static bool
+icc_send(const char *why, struct mpss_bcm **bcms, unsigned count)
+{
+	uint32_t address[RPMH_MOST_COMMANDS], data[RPMH_MOST_COMMANDS];
+	unsigned order[RPMH_MOST_COMMANDS], n = count;
+	uint64_t began;
+	const char *problem;
+	uint32_t done;
+
+	if (n == 0 || n > RPMH_MOST_COMMANDS) {
+		return false;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		unsigned at = i;
+
+		order[i] = i;
+		while (at > 0 && bcms[order[at - 1]]->vcd > bcms[i]->vcd) {
+			order[at] = order[at - 1];
+			at--;
+		}
+		order[at] = i;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		struct mpss_bcm *b = bcms[order[i]];
+		bool commit = i + 1 == n || bcms[order[i + 1]]->vcd != b->vcd;
+
+		address[i] = b->address;
+		data[i] = BCM_TCS(commit, b->x, b->y);
+	}
+	need(&rsc);
+	if (leaving) {
+		if (!lck_mtx_try_lock(&darwin_rsc_lock)) {
+			printf("mpss: %u: the sequencer's lock is held: %s are not asked\n", step, why);
+			return false;
+		}
+	} else {
+		lck_mtx_lock(&darwin_rsc_lock);
+	}
+	printf("mpss: %u: about to ask RPMh through TCS %u for %s:", step, RPMH_TCS, why);
+	for (unsigned i = 0; i < n; i++) {
+		printf(" %s(%#x)=%#x", bcms[order[i]]->name, address[i], data[i]);
+	}
+	printf("\n");
+	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for %s", step, why);
+	hold();
+	began = now_us();
+	problem = darwin_rpmh_send_rsc(rsc.base, darwin_board()->rpmh.tcs_offset, address, data, n);
+	done = (problem == NULL) ? 1u : 0u;
+	printf("mpss: %u: RPMh %s after %llu us for %s%s%s\n", step, done ? "HAS DONE IT" : "HAS NOT SAID DONE",
+	    now_us() - began, why, problem ? ": " : "", problem ? problem : "");
+	lck_mtx_unlock(&darwin_rsc_lock);
+	if (done) {
+		hold();
+	}
+	return done != 0;
+}
+
+static bool
+icc_vote(bool rproc, bool crypto)
+{
+	struct mpss_bcm mc0, acv, ce0, sn0, sn3, sh0, sh1;
+	struct mpss_bcm *all[7] = { &mc0, &acv, &ce0, &sn0, &sn3, &sh0, &sh1 };
+	const char *why;
+
+	if (!mpss_bcm_lookup(&mc0, "MC0", false) || !mpss_bcm_lookup(&acv, "ACV", true) ||
+	    !mpss_bcm_lookup(&ce0, "CE0", false) || !mpss_bcm_lookup(&sn0, "SN0", false) ||
+	    !mpss_bcm_lookup(&sn3, "SN3", false) || !mpss_bcm_lookup(&sh0, "SH0", false) ||
+	    !mpss_bcm_lookup(&sh1, "SH1", true)) {
+		return false;
+	}
+	mc0.x = mc0.y = (rproc || crypto) ? 0x3fffu : 1u;
+	acv.x = 0;
+	acv.y = (rproc || crypto) ? 1u : 0u;
+	ce0.x = ce0.y = crypto ? 0x3fffu : 0u;
+	sn0.x = sn0.y = crypto ? 0x3fffu : 1u;
+	sn3.x = sn3.y = crypto ? 0x3fffu : 0u;
+	sh0.x = sh0.y = crypto ? 0x3fffu : 1u;
+	sh1.x = 0;
+	sh1.y = crypto ? 1u : 0u;
+	if (rproc && crypto) {
+		why = "modem rproc_ddr and crypto_ddr votes";
+	} else if (rproc) {
+		why = "modem rproc_ddr votes";
+	} else if (crypto) {
+		why = "modem crypto_ddr votes";
+	} else {
+		why = "idle bus clock managers";
+	}
+	return icc_send(why, all, sizeof(all) / sizeof(all[0]));
+}
 
 /* The IPA's clock, on or off: the BCM "IP0" (dt of Linux: clocks = <&rpmhcc RPMH_IPA_CLK>). */
 static bool
@@ -1060,6 +1223,9 @@ static uint32_t pas_mpss = PAS_MPSS_DEFAULT;
 static uint32_t mpss_dtb_memory = 0;            /* SM8550/cliffs: 0x98900000 (q6_mpss_dtb_region) */
 static uint32_t mpss_dtb_size = 0x80000u;       /* 512 KiB */
 static uint32_t pas_mpss_dtb = 0x26u;           /* SM8550/cliffs: mpss_dtb PAS ID */
+static uint32_t mpss_dsm_memory = 0;            /* cliffs: 0x86b00000 (dsm_partition_1_region); also our staging area */
+static uint32_t mpss_dsm_size = 0x03700000u;    /* cliffs: 55 MiB, nomap */
+static bool mpss_dsm_assigned;                  /* the DSM memory is now the modem's (until we take it back) */
 
 
 /*
@@ -1306,13 +1472,28 @@ step_mailbox(void)
 #define SCM_THREE_VALUES        3
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
 #define SCM_INTERRUPTED         1
+#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
+#define SCM_ASSIGN_ARGUMENTS    0x1117          /* seven: a buffer, a value, a buffer, a value, a buffer, two values */
+#define VMID_HLOS               3
+#define VMID_MSS_MSA            15
+#define VM_PERM_RW              6
 
 static LCK_MTX_DECLARE(dsp_lock, &mpss_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
+static bool xo_asked;                   /* our XO clock vote stands */
+static bool icc_rproc_voted;            /* our rproc_ddr interconnect vote stands */
+static bool icc_crypto_voted;           /* our crypto_ddr interconnect vote stands */
 static bool dsp_started;
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
+
+/* The modem's XO clock: clk-rpmh sends the raw resource-on value (3) to xo.lvl, or 0 when given back. */
+static bool
+xo_clock(bool on)
+{
+	return rpmh_command("xo.lvl", on ? 3u : 0u);
+}
 
 static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
@@ -1326,7 +1507,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 #if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no TrustZone: never answered, as below) */
-	for (int i = 0; i < 100; i++) {
+	for (uint32_t i = 0; i < (1u << 20); i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -1340,10 +1521,13 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
 		if (x0 != SCM_INTERRUPTED) {
-			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
+			printf("mpss: %u: TrustZone returns %d, answer %#llx (resumes=%u)\n", step, (int32_t)x0, x1, i);
 			*answer = x1;
 			lck_mtx_unlock(&darwin_scm_lock);
 			return (int32_t)x0;
+		}
+		if ((i & 0xffffu) == 0xffffu) {
+			printf("mpss: %u: TrustZone still says interrupted after %u resumes (session %#llx)\n", step, i + 1, session);
 		}
 	}
 #else
@@ -1352,6 +1536,86 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	printf("mpss: %u: TrustZone keeps saying the call was interrupted\n", step);
 	lck_mtx_unlock(&darwin_scm_lock);
 	return -1;
+}
+
+struct scm_memory_owner {
+	uint32_t vmid, permission;
+};
+
+/* TrustZone asked to move memory from one owner to another, as Linux's qcom_scm_assign_mem(). */
+static bool
+scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint32_t *sources, unsigned source_count,
+    const struct scm_memory_owner *destinations, unsigned destination_count)
+{
+	struct {
+		uint64_t address, size;                 /* +0: the memory */
+		uint64_t pad0[6];
+		uint32_t sources[3];                    /* +64: who has it */
+		uint32_t pad1[13];
+		struct {                                /* +128: who is to have it */
+			uint32_t vmid, permission;
+			uint64_t context;
+			uint32_t context_size, unused;
+		} destinations[3];
+		uint8_t pad2[40];
+		uint64_t more[7];                       /* +240: the arguments beyond the registers */
+	} *page;
+	vm_offset_t memory = 0;
+	uint64_t answer = ~0ull, pa;
+	int32_t result;
+
+	if (source_count == 0 || source_count > 3 || destination_count == 0 || destination_count > 3) {
+		return false;
+	}
+	if (kmem_alloc(kernel_map, &memory, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	page = (void *)memory;
+	page->address = address;
+	page->size = size;
+	for (unsigned i = 0; i < source_count; i++) {
+		page->sources[i] = sources[i];
+	}
+	for (unsigned i = 0; i < destination_count; i++) {
+		page->destinations[i].vmid = destinations[i].vmid;
+		page->destinations[i].permission = destinations[i].permission;
+	}
+	pa = kvtophys(memory);
+	page->more[0] = source_count * 4;                               /* argument 3: the size of the sources */
+	page->more[1] = pa + 128;                                       /* 4: the destinations */
+	page->more[2] = destination_count * sizeof(page->destinations[0]);   /* 5: their size */
+	page->more[3] = 0;                                              /* 6: spare */
+	darwin_cache_flush(memory, memory + PAGE_SIZE);
+	settle();
+	result = scm(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
+	kmem_free(kernel_map, memory, PAGE_SIZE);
+	if (result != 0 || answer != 0) {
+		printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): the call returns %d, its answer is %#llx\n", step, what,
+		    result, answer);
+		return false;
+	}
+	return true;
+}
+
+/* As Android's adsp_start/adsp_stop do: hand the modem's DSM region over, and take it back. */
+static bool
+mpss_dsm_share(bool in)
+{
+	uint32_t source = in ? VMID_HLOS : VMID_MSS_MSA;
+	struct scm_memory_owner destination = { in ? VMID_MSS_MSA : VMID_HLOS, VM_PERM_RW };
+	bool ok;
+
+	if (mpss_dsm_memory == 0 || mpss_dsm_size == 0) {
+		return true;
+	}
+	ok = scm_assign_memory(in ? "to give the modem its DSM memory" : "to take back the modem's DSM memory", mpss_dsm_memory,
+	    mpss_dsm_size, &source, 1, &destination, 1);
+	if (ok) {
+		mpss_dsm_assigned = in;
+		printf("mpss: %u: %s memory %#x..%#x\n", step, in ? "DSM assigned" : "DSM reclaimed",
+		    mpss_dsm_memory, mpss_dsm_memory + mpss_dsm_size);
+	}
+	return ok;
 }
 
 static uint32_t
@@ -1449,25 +1713,64 @@ dsp_ask_to_stop(uint32_t bound_ms)
 
 static void link_stop(void);
 
+/* Put back the rails, XO and interconnect votes a failed start asked for. */
+static void
+start_resources_back(void)
+{
+	if (rails_asked) {
+		rails(0);
+		rails_asked = false;
+	}
+	if (xo_asked) {
+		xo_clock(false);
+		xo_asked = false;
+	}
+	if (icc_rproc_voted || icc_crypto_voted) {
+		icc_vote(false, false);
+		icc_rproc_voted = false;
+		icc_crypto_voted = false;
+	}
+}
+
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
 dsp_shutdown(const char *why)
 {
 	uint64_t answer = ~0ull;
 	int32_t result;
+	bool had_rproc = icc_rproc_voted, had_crypto = icc_crypto_voted, raised_crypto = false;
 
 	printf("mpss: %u: %s: the modem is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
 		link_stop();
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
+	if (!had_crypto) {
+		if (icc_vote(true, true)) {
+			icc_rproc_voted = true;
+			icc_crypto_voted = true;
+			raised_crypto = true;
+		} else {
+			printf("mpss: %u: the cipher buses could not be voted for the shutdown\n", step);
+		}
+	}
 	result = scm("to shut the modem down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss, 0, 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT SHUT THE MODEM DOWN: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
+		if (raised_crypto) {
+			icc_vote(had_rproc, had_crypto);
+			icc_rproc_voted = had_rproc;
+			icc_crypto_voted = had_crypto;
+		}
 		return false;
 	}
 	printf("mpss: %u: THE MODEM IS SHUT DOWN\n", step);
+	if (pas_mpss_dtb != 0 && pas_mpss_dtb != pas_mpss) {
+		uint64_t dtanswer = ~0ull;
+		int32_t dtresult = scm("to shut the modem dtb down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dtanswer);
+		printf("mpss: %u: dtb shutdown ret=%d ans=%#llx\n", step, dtresult, dtanswer);
+	}
 	if (ipa_loaded) {
 		ipa_firmware_stop();
 		ipa_loaded = false;
@@ -1475,15 +1778,15 @@ dsp_shutdown(const char *why)
 	if (!leaving) {
 		rmtfs_share(false);
 	}
+	if (mpss_dsm_assigned) {
+		mpss_dsm_share(false);
+	}
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_MPSS << 16 | IPCC_SMP2P);
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: modem, val: off}");
-	if (rails_asked) {
-		rails(0);
-		rails_asked = false;
-	}
+	start_resources_back();
 	return true;
 }
 
@@ -2530,20 +2833,19 @@ step_start(void)
 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
 	}
 	if (mpss_dtb_memory != 0) {
-		/* Run atomic modem_dtb(0x26) then modem(0x4) init+mem_setup BEFORE rails+AOP */
 		uint64_t dsize = 0, bsize = 0, dans = ~0ull;
 		uint8_t down = 0, bown = 0;
 		int32_t dr = -1;
 		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
 		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
 		if (dmdt != NULL && db01 != NULL && dsize <= PAGE_SIZE && bsize <= mpss_dtb_size) {
-			uint64_t stage_phys = 0x86b00000ull;
+			uint64_t stage_phys = (mpss_dsm_memory != 0 ? mpss_dsm_memory : 0x86b00000ull);
 			volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 			if (stage != NULL) {
 				for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
 				settle();
-				dr = scm("to take the modem dtb header (before rails+AOP)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
-				printf("mpss: %u: dtb init(0x86b00000 pre-rails) ret=%d ans=%#llx\n", step, dr, dans);
+				dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
+				printf("mpss: %u: dtb init(%#llx) ret=%d ans=%#llx\n", step, stage_phys, dr, dans);
 				ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
 			}
 			if (dr == 0 && dans == 0) {
@@ -2559,8 +2861,9 @@ step_start(void)
 					for (uint64_t i = 0; i < bsize; i++) dwrong += (ddst[i] != db01[i]);
 					printf("mpss: %u: dtb segment %llu bytes at %#x wrong=%llu\n", step, bsize, mpss_dtb_memory, dwrong);
 					ml_io_unmap((vm_offset_t)ddst, mpss_dtb_size);
-					dr = scm("to authenticate the modem dtb (pre-rails)", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
-					printf("mpss: %u: dtb auth (pre-rails) ret=%d ans=%#llx\n", step, dr, dans);
+					if (dwrong != 0) {
+						dr = -1;
+					}
 				} else {
 					dr = -1;
 				}
@@ -2571,25 +2874,74 @@ step_start(void)
 		if (dmdt != NULL && down != 0) { void *p = (void *)(uintptr_t)dmdt; kfree_data(p, dsize); }
 		if (db01 != NULL && bown != 0) { void *p = (void *)(uintptr_t)db01; kfree_data(p, bsize); }
 		if (dr != 0 || dans != 0) {
-			printf("mpss: %u: pre-rails dtb auth failed, stopping safely\n", step);
+			printf("mpss: %u: dtb header load failed, stopping safely\n", step);
 			lck_mtx_unlock(&dsp_lock);
 			return false;
 		}
-		/* Now init+mem_setup modem(0x4) cleanly (reload modem.mdt because Step 5 called image_forget()!) */
+	}
+	if (!icc_vote(true, false)) {
+		printf("mpss: %u: rproc_ddr bus votes failed, stopping safely\n", step);
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	icc_rproc_voted = true;
+	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}") &&
+	    !(mailbox_send("{class: image, res: load_state, name: modem, val: off}") &&
+	      mailbox_send("{class: image, res: load_state, name: modem, val: on}"))) {
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	if (!xo_clock(true)) {
+		printf("mpss: %u: the XO clock is not taken, stopping safely\n", step);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	xo_asked = true;
+	if (!rails(384)) {
+		printf("mpss: %u: the rails are not taken, stopping safely\n", step);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	rails_asked = true;
+	if (!icc_vote(true, true)) {
+		printf("mpss: %u: crypto_ddr bus votes failed, stopping safely\n", step);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
+	icc_crypto_voted = true;
+	if (mpss_dtb_memory != 0) {
+		uint64_t dans = ~0ull;
+		int32_t dr = scm("to authenticate the modem dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
+		printf("mpss: %u: dtb auth ret=%d ans=%#llx\n", step, dr, dans);
+		if (dr != 0 || dans != 0) {
+			printf("mpss: %u: dtb auth failed, stopping safely\n", step);
+			mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+			start_resources_back();
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		}
+		/* Reload modem.mdt because Step 5 called image_forget(), then init+mem_setup modem(0x4). */
 		{
 			uint64_t msize = 0, mans = ~0ull;
 			uint8_t mown = 0;
 			int32_t mr = -1;
 			const uint8_t *mmdt = image_file("modem.mdt", &msize, &mown);
 			if (mmdt != NULL && msize <= PAGE_SIZE) {
-				uint64_t mstage_phys = 0x86b10000ull;
+				uint64_t mstage_phys = (mpss_dsm_memory != 0 ? (uint64_t)mpss_dsm_memory + 0x10000 : 0x86b10000ull);
 				volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 				if (mstage != NULL) {
 					for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < msize) ? mmdt[i] : 0;
 					settle();
 					printf("mpss: %u: modem.mdt reloaded sz=%llu magic=%08x\n", step, msize, *(volatile uint32_t *)mstage);
-					mr = scm("to init modem header (atomic step 7)", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mstage_phys, 0, 0, &mans);
-					printf("mpss: %u: modem init(0x86b10000) ret=%d ans=%#llx\n", step, mr, mans);
+					mr = scm("to init modem header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mstage_phys, 0, 0, &mans);
+					printf("mpss: %u: modem init(%#llx) ret=%d ans=%#llx\n", step, mstage_phys, mr, mans);
 					ml_io_unmap((vm_offset_t)mstage, PAGE_SIZE);
 				}
 			} else {
@@ -2597,26 +2949,22 @@ step_start(void)
 			}
 			if (mmdt != NULL && mown != 0) { void *p = (void *)(uintptr_t)mmdt; kfree_data(p, msize); }
 			if (mr == 0 && mans == 0) {
-				mr = scm("to setup modem memory (atomic step 7)", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, MPSS_MEMORY_SIZE, 0, &mans);
+				mr = scm("to setup modem memory", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, MPSS_MEMORY_SIZE, 0, &mans);
 				printf("mpss: %u: modem mem_setup ret=%d ans=%#llx\n", step, mr, mans);
 			}
 			if (mr != 0 || mans != 0) {
-				printf("mpss: %u: atomic modem init/mem_setup failed, stopping safely\n", step);
+				printf("mpss: %u: modem init/mem_setup failed, stopping safely\n", step);
+				mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+				start_resources_back();
 				lck_mtx_unlock(&dsp_lock);
 				return false;
 			}
 		}
 	}
-	if (!rails(384)) {
-		lck_mtx_unlock(&dsp_lock);
-		return false;
-	}
-	rails_asked = true;
-	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}") &&
-	    !(mailbox_send("{class: image, res: load_state, name: modem, val: off}") &&
-	      mailbox_send("{class: image, res: load_state, name: modem, val: on}"))) {
-		rails(0);
-		rails_asked = false;
+	if (!mpss_dsm_share(true)) {
+		printf("mpss: %u: DSM assignment failed, stopping safely\n", step);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -2628,9 +2976,11 @@ step_start(void)
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT START THE MODEM: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
+		if (mpss_dsm_assigned) {
+			mpss_dsm_share(false);
+		}
 		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
-		rails(0);
-		rails_asked = false;
+		start_resources_back();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -2663,6 +3013,18 @@ step_start(void)
 				limit = now + 3000000ull;
 				printf("mpss: %u: THE MODEM SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
 				    "it\n", step, state, (now - started) / 1000, (now - started) % 1000);
+				if (icc_crypto_voted) {
+					lck_mtx_lock(&dsp_lock);
+					if (icc_crypto_voted) {
+						if (icc_vote(true, false)) {
+							icc_crypto_voted = false;
+							printf("mpss: %u: crypto_ddr vote given back after the modem's start\n", step);
+						} else {
+							printf("mpss: %u: crypto_ddr vote is kept: RPMh did not take the release\n", step);
+						}
+					}
+					lck_mtx_unlock(&dsp_lock);
+				}
 			}
 			if ((state & DSP_HANDOVER) && !handed_over) {
 				handed_over = true;
@@ -2672,6 +3034,15 @@ step_start(void)
 				if (rails_asked) {
 					rails(0);
 					rails_asked = false;
+				}
+				if (xo_asked) {
+					xo_clock(false);
+					xo_asked = false;
+				}
+				if (icc_rproc_voted || icc_crypto_voted) {
+					icc_vote(false, false);
+					icc_rproc_voted = false;
+					icc_crypto_voted = false;
 				}
 				lck_mtx_unlock(&dsp_lock);
 			}
@@ -3859,12 +4230,7 @@ link_stop(void)
 #define QMI_RESULT_FAILURE      1
 #define QMI_ERR_INTERNAL        1
 #define QMI_ERR_MALFORMED       2
-#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
-#define SCM_ASSIGN_ARGUMENTS    0x1117          /* seven: a buffer, a value, a buffer, a value, a buffer, two values */
-#define VMID_HLOS               3
-#define VMID_MSS_MSA            15
 #define VMID_NAV                0x2b            /* the modem's navigation side; dt: qcom,vm-nav-path of qcom,rmtfs_sharedmem@0 */
-#define VM_PERM_RW              6
 
 static struct {
 	const char *path, *partition;
@@ -7214,6 +7580,8 @@ soc_override(void)
 	PE_parse_boot_argn("soc_mpss_size", &mpss_memory_size, sizeof(mpss_memory_size));
 	PE_parse_boot_argn("soc_mpss_dtb_mem", &mpss_dtb_memory, sizeof(mpss_dtb_memory));
 	PE_parse_boot_argn("soc_mpss_dtb_size", &mpss_dtb_size, sizeof(mpss_dtb_size));
+	PE_parse_boot_argn("soc_mpss_dsm_mem", &mpss_dsm_memory, sizeof(mpss_dsm_memory));
+	PE_parse_boot_argn("soc_mpss_dsm_size", &mpss_dsm_size, sizeof(mpss_dsm_size));
 	PE_parse_boot_argn("soc_pas_mpss_dtb", &pas_mpss_dtb, sizeof(pas_mpss_dtb));
 	PE_parse_boot_argn("soc_imem", &ipa_imem, sizeof(ipa_imem));
 	PE_parse_boot_argn("soc_ipa_stream", &ipa_stream, sizeof(ipa_stream));
