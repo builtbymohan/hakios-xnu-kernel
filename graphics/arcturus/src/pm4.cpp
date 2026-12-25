@@ -65,6 +65,8 @@ uint32_t mapRegA7xx(uint32_t r) {
     case 0xb4c4: return 0xb2c4; // SP_PS_2D_SRC_PITCH
     case 0xb4c1: return 0xb2c1; // SP_PS_2D_SRC_SIZE
     case 0xb4d1: return 0xab21; // SP_WINDOW_OFFSET
+    case 0xa9f2: return 0xa9f8; // SP_CS_IBO lo (after 8 bindless bases on A7XX/A8XX, not 5 as on A6XX)
+    case 0xa9f3: return 0xa9f9; // SP_CS_IBO hi
     default: return r;
     }
 }

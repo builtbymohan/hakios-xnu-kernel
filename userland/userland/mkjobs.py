@@ -242,11 +242,9 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
             # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
             # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)
-            'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics',
-            # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
-            # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
-            # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
-            'PerfPowerServices')
+            'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics')
+            # (PerfPowerServices re-enabled so com.apple.powerlog.* XPC services answer instead of
+            # hanging callers like Settings > Battery. Monitor idle CPU after rebuild.)
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

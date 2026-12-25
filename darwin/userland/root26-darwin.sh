@@ -343,12 +343,9 @@ done
 # Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
 # time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
 # software. Without the job its Mach services are unknown and their clients fail at once.
-# PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
-# Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
-# (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
-# image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
-# half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+# PerfPowerServices is re-enabled (exec_deny defaults to empty) so com.apple.powerlog.* XPC calls
+# answer instead of blocking Settings -> Battery / PLClientLogger callers indefinitely.
+for job in com.apple.ScreenTimeAgent; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated

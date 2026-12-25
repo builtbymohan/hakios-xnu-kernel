@@ -748,6 +748,32 @@ spareAsked(uint64_t size, bool missed)
 	IOLockWakeup(gGPULock, &gSpares, false);
 }
 
+#define GPU_VA_GRANULE 0x10000ull
+static inline uint64_t
+gpuVaSpan(uint64_t size)
+{
+	return (size + (GPU_VA_GRANULE - 1)) & ~(GPU_VA_GRANULE - 1);
+}
+
+static IOBufferMemoryDescriptor *gTailZeroMem;
+static addr64_t gTailZeroPhys;
+static addr64_t
+gpuTailZeroPhys(void)
+{
+	if (gTailZeroPhys == 0 && gTailZeroMem == NULL) {
+		gTailZeroMem = gpuMakeMemory(4096);
+		if (gTailZeroMem != NULL) {
+			void *bytes = gTailZeroMem->getBytesNoCopy();
+			if (bytes != NULL) {
+				bzero(bytes, 4096);
+			}
+			IOByteCount got = 0;
+			gTailZeroPhys = gTailZeroMem->getPhysicalSegment(0, &got, kIOMemoryMapperNone);
+		}
+	}
+	return gTailZeroPhys;
+}
+
 static void
 spareDrop(struct gpu_spare * s)
 {
@@ -756,7 +782,7 @@ spareDrop(struct gpu_spare * s)
 		if (last != 0 && !darwin_gpu_done(last)) {
 			return; /* wait until all in-flight GPU work completes before unmapping */
 		}
-		if (darwin_gpu_unmap(s->address, s->size)) {
+		if (darwin_gpu_unmap(s->address, gpuVaSpan(s->size))) {
 			darwin_gpu_address_free(s->address, s->size);
 		} else {
 			s->memory->retain();
@@ -845,13 +871,21 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 			}
 		}
 		if (mapped) {
+			uint64_t mappedEnd = (size + 4095) & ~(uint64_t)4095;
+			uint64_t spanEnd = gpuVaSpan(size);
+			addr64_t zphys = mappedEnd < spanEnd ? gpuTailZeroPhys() : 0;
+			for (uint64_t offset = mappedEnd; zphys != 0 && mapped && offset < spanEnd; offset += 4096) {
+				mapped = darwin_gpu_map(address + offset, zphys, true);
+			}
+		}
+		if (mapped) {
 			darwin_gpu_mapped();
 			slot->memory = memory;
 			slot->address = address;
 			gSpareMade++;
 		} else {
 			if (address != 0 && darwin_gpu_ready()) {
-				if (darwin_gpu_unmap(address, size)) {
+				if (darwin_gpu_unmap(address, gpuVaSpan(size))) {
 					darwin_gpu_address_free(address, size);
 				} else {
 					memory->retain();
@@ -1383,7 +1417,7 @@ DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
 			b->memory = NULL;               /* (now the kept one's) */
 		} else if (darwin_gpu_ready()) {
-			if (darwin_gpu_unmap(b->address, b->size)) {
+			if (darwin_gpu_unmap(b->address, gpuVaSpan(b->size))) {
 				darwin_gpu_address_free(b->address, b->size);
 			} else {
 				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
@@ -1416,7 +1450,7 @@ DarwinGPUUserClient::reap(void)
 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
 			left->memory = NULL;
 		} else if (darwin_gpu_ready()) {
-			if (darwin_gpu_unmap(left->address, left->size)) {
+			if (darwin_gpu_unmap(left->address, gpuVaSpan(left->size))) {
 				darwin_gpu_address_free(left->address, left->size);
 			} else {
 				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
@@ -1591,9 +1625,17 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 		mapped = phys != 0 && darwin_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
 	}
+	if (mapped) {
+		uint64_t mappedEnd = (size + 4095) & ~(uint64_t)4095;
+		uint64_t spanEnd = gpuVaSpan(size);
+		addr64_t zphys = mappedEnd < spanEnd ? gpuTailZeroPhys() : 0;
+		for (uint64_t offset = mappedEnd; zphys != 0 && mapped && offset < spanEnd; offset += 4096) {
+			mapped = darwin_gpu_map(b->address + offset, zphys, true);
+		}
+	}
 	darwin_gpu_mapped();
 	if (!mapped) {
-		(void)darwin_gpu_unmap(b->address, size);
+		(void)darwin_gpu_unmap(b->address, gpuVaSpan(size));
 		darwin_gpu_address_free(b->address, size);
 		IOLog("DarwinGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
@@ -1622,7 +1664,7 @@ DarwinGPUUserClient::dropKept(struct gpu_kept * k)
 		return;
 	}
 	if (darwin_gpu_ready()) {
-		if (darwin_gpu_unmap(k->address, k->size)) {
+		if (darwin_gpu_unmap(k->address, gpuVaSpan(k->size))) {
 			darwin_gpu_address_free(k->address, k->size);
 		} else {
 			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
