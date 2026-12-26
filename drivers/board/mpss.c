@@ -7643,7 +7643,9 @@ darwin_mpss_init(void)
 	}
 	uint32_t soc_mem_arg = 0;
 	bool has_override = PE_parse_boot_argn("soc_mpss_mem", &soc_mem_arg, sizeof(soc_mem_arg)) && soc_mem_arg != 0;
-	if (!darwin_board_has(DARWIN_HAS_MODEM_SM7325) && !has_override) {
+	const struct darwin_board *b = darwin_board();
+	bool is_cliffs = (b != NULL && b->rpmh.rsc == 0x17a20000u);
+	if (!darwin_board_has(DARWIN_HAS_MODEM_SM7325) && !has_override && !is_cliffs) {
 		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\" (or soc_mpss_mem=...), and this is not one\n");
 		return;
 	}
