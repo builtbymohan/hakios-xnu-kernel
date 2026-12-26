@@ -624,6 +624,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	uint64_t _uniqueIdentifier;         /* from a counter, never 0 and never the object's address: see hm_next_resource_id */
 	IOSurfaceRef _iosurface;            /* the surface whose pixels the texture's rows are (retained), NULL for one of its own */
 	NSUInteger _iosurfacePlane;
+	id _backingBuffer;                  /* retained MTLBuffer when created as a linear view over buffer bytes */
+	NSUInteger _backingOffset;
 	BOOL _shadow;                       /* the rows are a copy of _iosurface's, refreshed when its seed moves (see below) */
 	uint32_t _shadowSeed;
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
@@ -648,6 +650,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)darwinTexture;
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (void)darwinSetBackingBuffer:(id)buf offset:(NSUInteger)offset;
 - (void)darwinShadow:(IOSurfaceRef)surface;
 - (BOOL)darwinIsShadow;
 - (BOOL)darwinIsTurned;
@@ -6011,7 +6014,11 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, arcturus_engine_error());
 		return nil;
 	}
-	return [[ArcturusTexture alloc] initWithDarwinDevice:_device texture:texture descriptor:descriptor usage:usage];
+	ArcturusTexture *result = [[ArcturusTexture alloc] initWithDarwinDevice:_device texture:texture descriptor:descriptor usage:usage];
+	if (result != nil && arcturus_engine_texture_origin(texture) == 2) {
+		[result darwinSetBackingBuffer:self offset:offset];
+	}
+	return result;
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */
@@ -6093,6 +6100,8 @@ HM_REFUSES_OUT_LOUD
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
+	[_backingBuffer release];
+	_backingBuffer = nil;
 	free(_shadowBase);
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
@@ -6186,9 +6195,15 @@ HM_REFUSES_OUT_LOUD
 - (id)parentTexture                 { return _parent; }
 - (NSUInteger)parentRelativeLevel   { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice   { return _parentSlice; }
-- (id)rootResource                  { return self; }
-- (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
-- (NSUInteger)bufferOffset          { return 0; }
+- (id)rootResource                  { return _backingBuffer != nil ? _backingBuffer : (_parent != nil ? [_parent rootResource] : self); }
+- (id)buffer                        { return _backingBuffer; }
+- (NSUInteger)bufferOffset          { return _backingOffset; }
+- (void)darwinSetBackingBuffer:(id)buf offset:(NSUInteger)offset
+{
+	[_backingBuffer release];
+	_backingBuffer = [buf retain];
+	_backingOffset = offset;
+}
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)arcturus_engine_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
 - (IOSurfaceRef)iosurface           { return _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
@@ -6383,6 +6398,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
+	[_backingBuffer release];
+	_backingBuffer = nil;
 	_iosurface = surface;
 	_iosurfacePlane = plane;
 }
@@ -12298,8 +12315,17 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 
 - (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
-	(void)icb; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self darwinRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	if (![indirectBuffer respondsToSelector:@selector(contents)] || ![indirectBuffer respondsToSelector:@selector(length)]) {
+		[self darwinRefuseDraw:_cmd what:"expects an indirect range buffer with contents/length; the command buffer is failed"];
+		return;
+	}
+	const NSUInteger len = [indirectBuffer length];
+	if (indirectBufferOffset + 8 > len) {
+		[self darwinRefuseDraw:_cmd what:"indirect execution range extends past end of buffer; the command buffer is failed"];
+		return;
+	}
+	const uint32_t *r = (const uint32_t *)((const uint8_t *)[indirectBuffer contents] + indirectBufferOffset);
+	[self executeCommandsInBuffer:icb withRange:NSMakeRange(r[0], r[1])];
 }
 
 /*
