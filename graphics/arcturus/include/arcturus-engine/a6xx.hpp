@@ -4618,5 +4618,10 @@ inline constexpr uint32_t CP_SET_SUBDRAW_SIZE_OP = 0x35u;          // adreno_pm4
 inline constexpr uint32_t REG_A6XX_PC_HS_INPUT_SIZE = 0x9801u;     // a6xx.xml:4385
 inline constexpr uint32_t REG_A6XX_PC_TESS_CNTL = 0x9802u;         // a6xx.xml:4390
 inline constexpr uint32_t REG_A6XX_SP_HS_WAVE_INPUT_SIZE = 0xa831u; // a6xx.xml:4855
+enum TessSpacing : uint32_t { TESS_EQUAL = 0, TESS_FRACTIONAL_ODD = 2, TESS_FRACTIONAL_EVEN = 3 };
+enum TessOutput : uint32_t { TESS_POINTS = 0, TESS_LINES = 1, TESS_CW_TRIS = 2, TESS_CCW_TRIS = 3 };
+constexpr uint32_t pcTessCntl(TessSpacing spacing, TessOutput output) {
+    return (static_cast<uint32_t>(spacing) & 3u) | ((static_cast<uint32_t>(output) & 3u) << 2);
+}
 
 }  // namespace arcturus::engine::a6xx
