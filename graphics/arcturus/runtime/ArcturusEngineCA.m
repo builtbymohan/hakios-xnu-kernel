@@ -631,6 +631,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _backingOffset;
 	id _heap;                           /* retained MTLHeap when allocated from an ArcturusHeap */
 	NSUInteger _heapOffset;
+	int _responsibleProcess;
 	BOOL _shadow;                       /* the rows are a copy of _iosurface's, refreshed when its seed moves (see below) */
 	uint32_t _shadowSeed;
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
@@ -969,19 +970,79 @@ HM_REFUSES_OUT_LOUD
 }
 @end
 
+@interface ArcturusIndirectComputeCommand : NSObject {
+@public
+	BOOL _active;
+	BOOL _threads;
+	id _pipeline;
+	id _bufs[16];
+	NSUInteger _offs[16];
+	MTLSize _grid;
+	MTLSize _tg;
+}
+- (void)reset;
+@end
+
+@implementation ArcturusIndirectComputeCommand
+HM_REFUSES_OUT_LOUD
+- (void)reset
+{
+	_active = NO;
+	_threads = NO;
+	[_pipeline release]; _pipeline = nil;
+	for (int i = 0; i < 16; i++) {
+		[_bufs[i] release]; _bufs[i] = nil; _offs[i] = 0;
+	}
+	_grid = MTLSizeMake(0, 0, 0);
+	_tg = MTLSizeMake(0, 0, 0);
+}
+- (void)dealloc
+{
+	[self reset];
+	[super dealloc];
+}
+- (void)setComputePipelineState:(id)pipelineState
+{
+	[_pipeline release];
+	_pipeline = [pipelineState retain];
+}
+- (void)setKernelBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index < 16) {
+		[_bufs[index] release];
+		_bufs[index] = [buffer retain];
+		_offs[index] = offset;
+	}
+}
+- (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+	_active = YES;
+	_threads = NO;
+	_grid = threadgroupsPerGrid;
+	_tg = threadsPerThreadgroup;
+}
+- (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+	_active = YES;
+	_threads = YES;
+	_grid = threadsPerGrid;
+	_tg = threadsPerThreadgroup;
+}
+@end
+
 @interface ArcturusIndirectCommandBuffer : NSObject {
 @public
 	id<MTLDevice> _device;
 	NSUInteger _size;
 	NSMutableArray *_commands;
 }
-- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount;
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount compute:(BOOL)isCompute;
 @end
 
 @implementation ArcturusIndirectCommandBuffer
 + (void)load { hm_adopt(self, @protocol(MTLIndirectCommandBuffer), "MTLIndirectCommandBuffer"); }
 HM_REFUSES_OUT_LOUD
-- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount compute:(BOOL)isCompute
 {
 	self = [super init];
 	if (self == nil) return nil;
@@ -989,7 +1050,8 @@ HM_REFUSES_OUT_LOUD
 	_size = maxCount;
 	_commands = [[NSMutableArray alloc] initWithCapacity:maxCount];
 	for (NSUInteger i = 0; i < maxCount; i++) {
-		ArcturusIndirectRenderCommand *c = [[ArcturusIndirectRenderCommand alloc] init];
+		id c = isCompute ? (id)[[ArcturusIndirectComputeCommand alloc] init]
+				 : (id)[[ArcturusIndirectRenderCommand alloc] init];
 		[_commands addObject:c];
 		[c release];
 	}
@@ -1015,8 +1077,7 @@ HM_REFUSES_OUT_LOUD
 }
 - (id)indirectComputeCommandAtIndex:(NSUInteger)commandIndex
 {
-	(void)commandIndex;
-	return nil;
+	return commandIndex < _size ? _commands[commandIndex] : nil;
 }
 @end
 
@@ -5888,7 +5949,8 @@ hm_refuse_sampler(NSString *why)
 	if (descriptor == nil || maxCount == 0) {
 		return nil;
 	}
-	return [[ArcturusIndirectCommandBuffer alloc] initWithDevice:(id<MTLDevice>)self maxCommandCount:maxCount];
+	const BOOL isCompute = ([descriptor commandTypes] & (MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads)) != 0;
+	return [[ArcturusIndirectCommandBuffer alloc] initWithDevice:(id<MTLDevice>)self maxCommandCount:maxCount compute:isCompute];
 }
 
 @end
@@ -6196,8 +6258,8 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)doesAliasResource:(id)resource           { (void)resource; return NO; }
 - (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
 - (BOOL)doesAliasAllResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
-- (int)responsibleProcess                        { return 0; }   /* no accounting of GPU memory by process in this kernel */
-- (void)setResponsibleProcess:(int)pid           { (void)pid; }
+- (int)responsibleProcess                        { return _responsibleProcess; }
+- (void)setResponsibleProcess:(int)pid           { _responsibleProcess = pid; }
 
 /* --- <MTLTexture>: the shape --- */
 
@@ -10202,6 +10264,38 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 /* function tables, acceleration structures, stage-in regions, imageblocks and indirect command buffers are declared by
  * <MTLComputeCommandEncoder> and refused through -forwardInvocation: above, by name */
+
+- (void)executeCommandsInBuffer:(id)icb withRange:(NSRange)range
+{
+	if (![icb isKindOfClass:[ArcturusIndirectCommandBuffer class]]) {
+		return;
+	}
+	ArcturusIndirectCommandBuffer *buf = (ArcturusIndirectCommandBuffer *)icb;
+	const NSUInteger end = MIN(NSMaxRange(range), buf->_size);
+	for (NSUInteger i = range.location; i < end; i++) {
+		id cmd = buf->_commands[i];
+		if (![cmd isKindOfClass:[ArcturusIndirectComputeCommand class]]) continue;
+		ArcturusIndirectComputeCommand *c = (ArcturusIndirectComputeCommand *)cmd;
+		if (!c->_active) continue;
+		if (c->_pipeline != nil) [self setComputePipelineState:c->_pipeline];
+		for (NSUInteger b = 0; b < 16; b++) {
+			if (c->_bufs[b] != nil) [self setBuffer:c->_bufs[b] offset:c->_offs[b] atIndex:b];
+		}
+		if (c->_threads) {
+			[self dispatchThreads:c->_grid threadsPerThreadgroup:c->_tg];
+		} else {
+			[self dispatchThreadgroups:c->_grid threadsPerThreadgroup:c->_tg];
+		}
+	}
+}
+
+- (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+	if (![indirectBuffer respondsToSelector:@selector(contents)] || ![indirectBuffer respondsToSelector:@selector(length)]) return;
+	if (indirectBufferOffset + 8 > [indirectBuffer length]) return;
+	const uint32_t *r = (const uint32_t *)((const uint8_t *)[indirectBuffer contents] + indirectBufferOffset);
+	[self executeCommandsInBuffer:icb withRange:NSMakeRange(r[0], r[1])];
+}
 
 - (void)endEncoding
 {
