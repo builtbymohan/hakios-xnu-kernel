@@ -824,14 +824,20 @@ constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
 std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
     std::lock_guard<std::mutex> g(lock_);
     const int l = perWave ? 1 : 0;
+    const uint32_t spCores = a6xx::isA7xx() ? 6u : kSpCores;
     if (privatePerFiber_[l] < bytes) {
         uint32_t perFiber = 512;
         while (perFiber < bytes) perFiber *= 2;
         const uint64_t perSp = (uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095);
-        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * kSpCores, why);
+        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * spCores, why);
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
         privatePerFiber_[l] = perFiber;
+        if (a6xx::isA7xx()) {
+            std::fprintf(stderr, "ArcturusEngine: pvtmem va=%#llx perFiber=%u perSp=%#llx cores=%u total=%#llx perWave=%d\n",
+                         (unsigned long long)private_[l].back()->gpuAddress(), perFiber,
+                         (unsigned long long)perSp, spCores, (unsigned long long)(perSp * spCores), perWave ? 1 : 0);
+        }
     }
     const uint32_t perFiber = privatePerFiber_[l];
     out->address = private_[l].back()->gpuAddress();
