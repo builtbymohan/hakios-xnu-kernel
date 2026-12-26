@@ -2835,8 +2835,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         }
         regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
         regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
-        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
-        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        if (a6xx::isA7xx()) {
+            reg(stream, 0x0d08u, 0); // A7XX_VSC_UNKNOWN_0D08 (tu_cmd_buffer.cc update_vsc_pipe)
+        } else {
+            reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+            reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        }
         event(stream, UNK_2C);
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
@@ -2912,7 +2916,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // (by offsets from the VSC registers the binning pass set, as turnip on A6XX; fd6's CP_SET_BIN_DATA5 with the
                 // addresses works as well, stage 7, once RM6_BIN_END_OF_DRAWS lets each tile's streams go)
                 const uint32_t w[4] = {cpSetBinData5_0(pw * ph, n), pipe * kVscDrawPitch, pipe * 4, pipe * kVscPrimPitch};
-                if (o.gmemBinningStage == 7) {
+                if (o.gmemBinningStage == 7 || a6xx::isA7xx()) {
                     const uint64_t d = drawStrm + uint64_t(pipe) * kVscDrawPitch, z = drawSizes + pipe * 4ull, q = primStrm + uint64_t(pipe) * kVscPrimPitch;
                     const uint32_t a[7] = {w[0], uint32_t(d), uint32_t(d >> 32), uint32_t(z), uint32_t(z >> 32), uint32_t(q), uint32_t(q >> 32)};
                     stream.packet(CP_SET_BIN_DATA5, a, 7);

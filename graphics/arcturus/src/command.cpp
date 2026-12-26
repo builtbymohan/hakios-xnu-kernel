@@ -236,11 +236,6 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
     if (allocBytes > 4ull * k.numWords) {
         std::memset(static_cast<uint8_t*>(b->contents()) + 4ull * k.numWords, 0, allocBytes - 4ull * k.numWords);
     }
-    if (a6xx::isA7xx() && k.instrlen >= 100) {
-        std::fprintf(stderr, "ArcturusEngine: prog va=%#llx instr=%u words=%u code=%#llx alloc=%#llx\n",
-                     (unsigned long long)b->gpuAddress(), k.instrlen, k.numWords,
-                     (unsigned long long)codeBytes, (unsigned long long)allocBytes);
-    }
     resident_.emplace(k.words, Resident{std::vector<uint32_t>(k.words, k.words + k.numWords), b});
     residentBytes_ += 4ull * k.numWords;
     return b;
@@ -833,11 +828,6 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
         privatePerFiber_[l] = perFiber;
-        if (a6xx::isA7xx()) {
-            std::fprintf(stderr, "ArcturusEngine: pvtmem va=%#llx perFiber=%u perSp=%#llx cores=%u total=%#llx perWave=%d\n",
-                         (unsigned long long)private_[l].back()->gpuAddress(), perFiber,
-                         (unsigned long long)perSp, spCores, (unsigned long long)(perSp * spCores), perWave ? 1 : 0);
-        }
     }
     const uint32_t perFiber = privatePerFiber_[l];
     out->address = private_[l].back()->gpuAddress();
