@@ -3034,6 +3034,16 @@ step_start(void)
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
+	if (s7_stop <= 6) {
+		printf("mpss: %u: stopping at s7_stop=%u (after mpss_dsm_share)\n", step, s7_stop);
+		if (mpss_dsm_assigned) {
+			mpss_dsm_share(false);
+		}
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	hold();
 	result = scm("to authenticate the modem's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss, 0, 0, 0,
 	    &answer);
