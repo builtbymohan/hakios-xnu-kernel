@@ -6386,7 +6386,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	_iosurface = surface;
 	_iosurfacePlane = plane;
 }
-- (BOOL)isShareable                 { return NO; }
+- (BOOL)isShareable                 { return _iosurface != NULL; }
 - (BOOL)isSparse                    { return NO; }
 - (NSUInteger)firstMipmapInTail     { return 0; }
 - (NSUInteger)tailSizeInBytes       { return 0; }
@@ -6610,11 +6610,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 
 /* --- <MTLTextureSPI> --- */
 
-- (BOOL)isCompressed                      { return NO; }   /* linear rows; no lossless compression on this GPU's path */
+- (BOOL)isCompressed                      { return _texture != NULL && arcturus_engine_texture_origin(_texture) == 3; }
 - (NSInteger)compressionFeedback          { return 0; }
 - (BOOL)isDrawable                        { return NO; }   /* no CAMetalLayer hands these out */
 - (unsigned)swizzleKey                    { return 0; }    /* the identity swizzle's key */
-- (NSUInteger)numFaces                    { return 1; }    /* a cube has six; this is not one */
+- (NSUInteger)numFaces                    { const MTLTextureType t = [self textureType]; return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1; }
 - (NSUInteger)rotation                    { return 0; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
 - (uint64_t)gpuHandle                     { return _uniqueIdentifier; }
