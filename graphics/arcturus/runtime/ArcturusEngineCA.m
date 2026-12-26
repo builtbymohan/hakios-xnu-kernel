@@ -3416,7 +3416,10 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	uint64_t chipId = arcturus_engine_gpu_id(_gpu);
+	const char *chipName = (chipId == 0x43030b00ull) ? "Adreno 735" :
+	                       ((chipId >> 24) == 0x43ull) ? "Adreno 7xx" : "Adreno 642L";
+	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)", chipName, (unsigned long long)chipId];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
