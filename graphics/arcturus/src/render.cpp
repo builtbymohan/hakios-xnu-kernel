@@ -2808,6 +2808,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     };
     crumb(0xa);
     if (vsc != 0) {
+        if (a6xx::isA7xx()) {
+            // A7xx: disable concurrent BV/BR binning so BR runs visibility sequentially (tu_cmd_buffer.cc:1592)
+            command1(stream, 0x17u, (1u << 27) | 1u); // CP_THREAD_CONTROL: CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE
+        }
         // the binning pass (emit_binning_pass): the whole window, RM6_BIN_VISIBILITY, the bins' layout, every draw once
         regs(stream, REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL, {regXY(plan.x0, plan.y0), regXY(plan.x0 + plan.cols * plan.binW - 1, plan.y0 + plan.rows * plan.binH - 1)});
         command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_VISIBILITY));
@@ -2888,6 +2892,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             const uint32_t w[3] = {(0x0c38u + 0x20u * k) | 32u << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
             stream.packet(CP_REG_TO_MEM, w, 3);
         }
+        // Match tu_cmd_buffer.cc:1825-1829 at end of binning pass
+        command1(stream, CP_SET_VISIBILITY_OVERRIDE, 0);
+        command1(stream, CP_SET_MODE, 0);
     }
     for (uint32_t ry = 0; ry < plan.rows; ry++) {
         for (uint32_t rx = 0; rx < plan.cols; rx++) {
