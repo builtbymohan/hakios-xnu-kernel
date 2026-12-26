@@ -1098,6 +1098,10 @@ void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
 }
+void arcturus_engine_cb_set_dedup(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setDedup(on != 0); });
+    cb->cb->setDedup(on != 0);
+}
 void arcturus_engine_cb_set_statics_exclude(arcturus_engine_cb* cb, uint32_t blocks) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, blocks] { cb->cb->setStaticsExclude(blocks); });
     cb->cb->setStaticsExclude(blocks);

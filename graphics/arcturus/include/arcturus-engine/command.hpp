@@ -184,6 +184,7 @@ public:
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
+    void setDedup(bool on) { dedup_ = on; }
     // GMEM's refinements off, for a bisect on the phone: kGmemWholeArea tiles the whole window whatever the draws touch,
     // kGmemEveryAttachment loads and stores every attachment, kGmemFetchBarrier orders a fetch by the barrier;
     // kGmemFetchNoBarrier leaves a tile's fetch to the rasterizer's ordering alone, kGmemOrderAll puts every draw of a
@@ -280,6 +281,7 @@ private:
     std::shared_ptr<Buffer> drawStamps_;
     void drawStamp(uint32_t slot);
     bool gmem_ = true;
+    bool dedup_ = true;
     uint32_t gmemOff_ = 0;
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;

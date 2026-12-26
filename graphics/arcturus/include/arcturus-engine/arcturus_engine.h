@@ -587,6 +587,7 @@ unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
 /* GMEM's refinements turned off (CommandBuffer::setGmemOff's bits: 1 whole area, 2 every attachment, 4 fetch barrier) */
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
+void arcturus_engine_cb_set_dedup(arcturus_engine_cb *cb, int on);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */
 void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */

@@ -3742,10 +3742,12 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
 }
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
-                         const render::Options& options) {
+                         const render::Options& optionsIn) {
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
+    render::Options options = optionsIn;
+    if (!dedup_) options.dedupRegs = false;
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
     if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;

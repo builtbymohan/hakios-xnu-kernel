@@ -7460,6 +7460,18 @@ hm_touch_lat_on(void)
 		 * any part in it does not). /private/var/tmp/arcturus-engine-statics turns them on again, to go on looking.
 		 */
 		arcturus_engine_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
+		{
+			static uint32_t ndPolls;
+			static int ndVal = 0;
+			if ((__atomic_fetch_add(&ndPolls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+				int v = access("/private/var/tmp/darwin-nodedup", F_OK) == 0;
+				if (v != ndVal) {
+					ndVal = v;
+					hm_print("darwin-nodedup: dedupRegs=%s\n", v ? "OFF" : "ON");
+				}
+			}
+			if (ndVal) arcturus_engine_cb_set_dedup(_cb, 0);
+		}
 		arcturus_engine_cb_set_statics_exclude(_cb, hm_statics_exclude());
 		arcturus_engine_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		arcturus_engine_cb_set_profile_draws(_cb, hm_fps_draws());
@@ -12217,6 +12229,29 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
+	{
+		static uint32_t ldPolls, ldCount;
+		static int ldOn;
+		if ((__atomic_fetch_add(&ldPolls, 1, __ATOMIC_RELAXED) & 63u) == 0) {
+			int v = access("/private/var/tmp/darwin-log-draws", F_OK) == 0;
+			if (v && !ldOn) ldCount = 0;
+			ldOn = v;
+		}
+		if (ldOn && ldCount < 300 && strcmp(getprogname(), "backboardd") == 0) {
+			ldCount++;
+			unsigned moreMask = 0;
+			for (unsigned mi = 0; mi < 7; mi++) if (_pass.more[mi].texture) moreMask |= (1u << (mi + 1));
+			const char *pname = arcturus_engine_program_name(program);
+			hm_print("drawdump[%u]: %s p=%u n=%u c0=%u %ux%u l=%u s=%u mrt=%#x tex=%u sc=%u,%u,%u,%u\n",
+				 ldCount, pname ? pname : "?", (unsigned)primitive, (unsigned)count,
+				 _pass.color0 ? 1u : 0u,
+				 _pass.color0 ? arcturus_engine_texture_width(_pass.color0) : 0u,
+				 _pass.color0 ? arcturus_engine_texture_height(_pass.color0) : 0u,
+				 _pass.load_action, _pass.store_action, moreMask, _fsHighestTexture,
+				 _hasScissor ? _scissor.x : 0u, _hasScissor ? _scissor.y : 0u,
+				 _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u);
+		}
+	}
 	if (hm_trace_draw([_pipeline darwinProgram], arcturus_engine_program_name([_pipeline darwinProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
