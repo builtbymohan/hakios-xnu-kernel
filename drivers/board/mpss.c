@@ -2861,10 +2861,17 @@ step_start(void)
 		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
 		ipa_loaded = ipa_fw != 0 && ipa_firmware_load();
 	}
+	uint32_t s7_stop = 99;
+	PE_parse_boot_argn("modem_s7_stop", &s7_stop, sizeof(s7_stop));
 	if (option("modem_share_off")) {
 		printf("mpss: %u: the buffer is not shared with the modem (modem_share_off)\n", step);
 	} else if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
+	}
+	if (s7_stop <= 1) {
+		printf("mpss: %u: stopping at s7_stop=%u (after rmtfs_share)\n", step, s7_stop);
+		lck_mtx_unlock(&dsp_lock);
+		return false;
 	}
 	if (mpss_dtb_memory != 0) {
 		uint64_t dsize = 0, bsize = 0, dans = ~0ull;
@@ -2913,12 +2920,23 @@ step_start(void)
 			return false;
 		}
 	}
+	if (s7_stop <= 2) {
+		printf("mpss: %u: stopping at s7_stop=%u (after dtb load)\n", step, s7_stop);
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	if (!icc_vote(true, false)) {
 		printf("mpss: %u: rproc_ddr bus votes failed, stopping safely\n", step);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
 	icc_rproc_voted = true;
+	if (s7_stop <= 3) {
+		printf("mpss: %u: stopping at s7_stop=%u (after icc_vote rproc)\n", step, s7_stop);
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}") &&
 	    !(mailbox_send("{class: image, res: load_state, name: modem, val: off}") &&
 	      mailbox_send("{class: image, res: load_state, name: modem, val: on}"))) {
@@ -2950,6 +2968,13 @@ step_start(void)
 		return false;
 	}
 	icc_crypto_voted = true;
+	if (s7_stop <= 4) {
+		printf("mpss: %u: stopping at s7_stop=%u (after mailbox/xo/rails/crypto_icc)\n", step, s7_stop);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	if (mpss_dtb_memory != 0) {
 		uint64_t dans = ~0ull;
 		int32_t dr = scm("to authenticate the modem dtb", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dans);
@@ -2994,6 +3019,13 @@ step_start(void)
 				return false;
 			}
 		}
+	}
+	if (s7_stop <= 5) {
+		printf("mpss: %u: stopping at s7_stop=%u (after dtb auth + modem init/mem_setup)\n", step, s7_stop);
+		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+		start_resources_back();
+		lck_mtx_unlock(&dsp_lock);
+		return false;
 	}
 	if (!mpss_dsm_share(true)) {
 		printf("mpss: %u: DSM assignment failed, stopping safely\n", step);
