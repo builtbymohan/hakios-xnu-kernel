@@ -867,6 +867,150 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 }
 @end
 
+/* ============================================================================================================
+ * Software-recorded Indirect Command Buffer (MTLIndirectCommandBuffer / MTLIndirectRenderCommand).
+ * Records draw / indexed draw commands and replays them directly on the render encoder.
+ * ============================================================================================================ */
+@interface ArcturusIndirectRenderCommand : NSObject {
+@public
+	BOOL _active;
+	BOOL _indexed;
+	id _pipeline;
+	id _vbufs[16];
+	NSUInteger _voffs[16];
+	id _fbufs[16];
+	NSUInteger _foffs[16];
+	MTLPrimitiveType _prim;
+	NSUInteger _vertexStart, _vertexCount, _instanceCount, _baseInstance;
+	NSUInteger _indexCount, _indexOffset;
+	NSInteger _baseVertex;
+	MTLIndexType _indexType;
+	id _indexBuffer;
+}
+- (void)reset;
+@end
+
+@implementation ArcturusIndirectRenderCommand
+HM_REFUSES_OUT_LOUD
+- (void)reset
+{
+	_active = NO;
+	_indexed = NO;
+	[_pipeline release]; _pipeline = nil;
+	for (int i = 0; i < 16; i++) {
+		[_vbufs[i] release]; _vbufs[i] = nil; _voffs[i] = 0;
+		[_fbufs[i] release]; _fbufs[i] = nil; _foffs[i] = 0;
+	}
+	[_indexBuffer release]; _indexBuffer = nil;
+	_prim = MTLPrimitiveTypeTriangle;
+	_vertexStart = _vertexCount = _instanceCount = _baseInstance = 0;
+	_indexCount = _indexOffset = 0;
+	_baseVertex = 0;
+	_indexType = MTLIndexTypeUInt16;
+}
+- (void)dealloc
+{
+	[self reset];
+	[super dealloc];
+}
+- (void)setRenderPipelineState:(id)pipelineState
+{
+	[_pipeline release];
+	_pipeline = [pipelineState retain];
+}
+- (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index < 16) {
+		[_vbufs[index] release];
+		_vbufs[index] = [buffer retain];
+		_voffs[index] = offset;
+	}
+}
+- (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index < 16) {
+		[_fbufs[index] release];
+		_fbufs[index] = [buffer retain];
+		_foffs[index] = offset;
+	}
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
+{
+	_active = YES;
+	_indexed = NO;
+	_prim = primitiveType;
+	_vertexStart = vertexStart;
+	_vertexCount = vertexCount;
+	_instanceCount = instanceCount;
+	_baseInstance = baseInstance;
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
+{
+	_active = YES;
+	_indexed = YES;
+	_prim = primitiveType;
+	_indexCount = indexCount;
+	_indexType = indexType;
+	[_indexBuffer release];
+	_indexBuffer = [indexBuffer retain];
+	_indexOffset = indexBufferOffset;
+	_instanceCount = instanceCount;
+	_baseVertex = baseVertex;
+	_baseInstance = baseInstance;
+}
+@end
+
+@interface ArcturusIndirectCommandBuffer : NSObject {
+@public
+	id<MTLDevice> _device;
+	NSUInteger _size;
+	NSMutableArray *_commands;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount;
+@end
+
+@implementation ArcturusIndirectCommandBuffer
++ (void)load { hm_adopt(self, @protocol(MTLIndirectCommandBuffer), "MTLIndirectCommandBuffer"); }
+HM_REFUSES_OUT_LOUD
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_device = device;
+	_size = maxCount;
+	_commands = [[NSMutableArray alloc] initWithCapacity:maxCount];
+	for (NSUInteger i = 0; i < maxCount; i++) {
+		ArcturusIndirectRenderCommand *c = [[ArcturusIndirectRenderCommand alloc] init];
+		[_commands addObject:c];
+		[c release];
+	}
+	return self;
+}
+- (void)dealloc { [_commands release]; [super dealloc]; }
+- (id<MTLDevice>)device { return _device; }
+- (NSUInteger)size { return _size; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (void)resetWithRange:(NSRange)range
+{
+	const NSUInteger end = MIN(NSMaxRange(range), _size);
+	for (NSUInteger i = range.location; i < end; i++) {
+		[(ArcturusIndirectRenderCommand *)_commands[i] reset];
+	}
+}
+- (id)indirectRenderCommandAtIndex:(NSUInteger)commandIndex
+{
+	return commandIndex < _size ? _commands[commandIndex] : nil;
+}
+- (id)indirectComputeCommandAtIndex:(NSUInteger)commandIndex
+{
+	(void)commandIndex;
+	return nil;
+}
+@end
+
 /* A texture layout (-newTextureLayoutWithDescriptor:isHeapOrBufferBacked:): how this device wants a texture's bytes in
  * memory a client fills ahead of the texture. ImageIO's ASTCTwiddler asks for one to stage an asset catalogue's ASTC
  * image ("twiddled" into the GPU's order on an Apple GPU), and the bytes reach Metal again through
@@ -5721,6 +5865,15 @@ hm_refuse_sampler(NSString *why)
 - (id)newSharedEvent
 {
 	return [[ArcturusEvent alloc] initWithDevice:(id<MTLDevice>)self];
+}
+
+- (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCommandCount:(NSUInteger)maxCount options:(MTLResourceOptions)options
+{
+	(void)options;
+	if (descriptor == nil || maxCount == 0) {
+		return nil;
+	}
+	return [[ArcturusIndirectCommandBuffer alloc] initWithDevice:(id<MTLDevice>)self maxCommandCount:maxCount];
 }
 
 @end
@@ -12118,8 +12271,29 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 
 - (void)executeCommandsInBuffer:(id)icb withRange:(NSRange)range
 {
-	(void)icb; (void)range;
-	[self darwinRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	if (![icb isKindOfClass:[ArcturusIndirectCommandBuffer class]]) {
+		[self darwinRefuseDraw:_cmd what:"expects an ArcturusIndirectCommandBuffer; the command buffer is failed"];
+		return;
+	}
+	ArcturusIndirectCommandBuffer *buf = (ArcturusIndirectCommandBuffer *)icb;
+	const NSUInteger end = MIN(NSMaxRange(range), buf->_size);
+	for (NSUInteger i = range.location; i < end; i++) {
+		ArcturusIndirectRenderCommand *c = (ArcturusIndirectRenderCommand *)buf->_commands[i];
+		if (!c->_active) continue;
+		if (c->_pipeline != nil) [self setRenderPipelineState:c->_pipeline];
+		for (NSUInteger b = 0; b < 16; b++) {
+			if (c->_vbufs[b] != nil) [self setVertexBuffer:c->_vbufs[b] offset:c->_voffs[b] atIndex:b];
+			if (c->_fbufs[b] != nil) [self setFragmentBuffer:c->_fbufs[b] offset:c->_foffs[b] atIndex:b];
+		}
+		if (c->_indexed && c->_indexBuffer != nil) {
+			[self drawIndexedPrimitives:c->_prim indexCount:c->_indexCount indexType:c->_indexType
+					indexBuffer:c->_indexBuffer indexBufferOffset:c->_indexOffset
+				      instanceCount:c->_instanceCount baseVertex:c->_baseVertex baseInstance:c->_baseInstance];
+		} else {
+			[self drawPrimitives:c->_prim vertexStart:c->_vertexStart vertexCount:c->_vertexCount
+			       instanceCount:c->_instanceCount baseInstance:c->_baseInstance];
+		}
+	}
 }
 
 - (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
