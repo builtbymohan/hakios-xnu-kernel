@@ -2821,7 +2821,16 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
-        reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
+        if (a6xx::isA7xx()) {
+            const uint32_t pseudo[9] = {
+                8u, uint32_t(drawStrm), uint32_t(drawStrm >> 32),      // DRAW_STRM_ADDRESS
+                9u, uint32_t(drawSizes), uint32_t(drawSizes >> 32),    // DRAW_STRM_SIZE_ADDRESS
+                10u, uint32_t(primStrm), uint32_t(primStrm >> 32),     // PRIM_STRM_ADDRESS
+            };
+            stream.packet(0x56u, pseudo, 9); // CP_SET_PSEUDO_REG
+        } else {
+            reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
+        }
         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
         {
             uint32_t pipes[kNumVscPipes] = {};
@@ -2833,11 +2842,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             }
             stream.registers(REG_A6XX_VSC_PIPE_CONFIG_REG, pipes, kNumVscPipes);
         }
-        regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
-        regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
         if (a6xx::isA7xx()) {
+            regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS + 2, {kVscPrimPitch, kVscPrimPitch - 64});
+            regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS + 2, {kVscDrawPitch, kVscDrawPitch - 64});
             reg(stream, 0x0d08u, 0); // A7XX_VSC_UNKNOWN_0D08 (tu_cmd_buffer.cc update_vsc_pipe)
         } else {
+            regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
+            regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
             reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
             reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
         }
@@ -2916,7 +2927,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // (by offsets from the VSC registers the binning pass set, as turnip on A6XX; fd6's CP_SET_BIN_DATA5 with the
                 // addresses works as well, stage 7, once RM6_BIN_END_OF_DRAWS lets each tile's streams go)
                 const uint32_t w[4] = {cpSetBinData5_0(pw * ph, n), pipe * kVscDrawPitch, pipe * 4, pipe * kVscPrimPitch};
-                if (o.gmemBinningStage == 7 || a6xx::isA7xx()) {
+                if (o.gmemBinningStage == 7) {
                     const uint64_t d = drawStrm + uint64_t(pipe) * kVscDrawPitch, z = drawSizes + pipe * 4ull, q = primStrm + uint64_t(pipe) * kVscPrimPitch;
                     const uint32_t a[7] = {w[0], uint32_t(d), uint32_t(d >> 32), uint32_t(z), uint32_t(z >> 32), uint32_t(q), uint32_t(q >> 32)};
                     stream.packet(CP_SET_BIN_DATA5, a, 7);
