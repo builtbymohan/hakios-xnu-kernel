@@ -233,6 +233,9 @@ std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string
     std::shared_ptr<Buffer> b = newBuffer(gpu_, allocBytes, why);
     if (b == nullptr || b->contents() == nullptr) return nullptr;
     memcpy(b->contents(), k.words, 4ull * k.numWords);
+    if (allocBytes > 4ull * k.numWords) {
+        std::memset(static_cast<uint8_t*>(b->contents()) + 4ull * k.numWords, 0, allocBytes - 4ull * k.numWords);
+    }
     if (a6xx::isA7xx() && k.instrlen >= 100) {
         std::fprintf(stderr, "ArcturusEngine: prog va=%#llx instr=%u words=%u code=%#llx alloc=%#llx\n",
                      (unsigned long long)b->gpuAddress(), k.instrlen, k.numWords,
