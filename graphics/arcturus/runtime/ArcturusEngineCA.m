@@ -2428,6 +2428,10 @@ HM_REFUSES_OUT_LOUD
 	struct arcturus_engine_render_pass _pass;      /* its darwin texture, load and store actions, clear colour */
 	ArcturusRenderPipelineState *_pipeline;
 	struct arcturus_engine_viewport _viewport;
+	id _tessFactorBuffer;
+	NSUInteger _tessFactorOffset;
+	NSUInteger _tessFactorStride;
+	float _tessFactorScale;
 	struct arcturus_engine_scissor _scissor;
 	BOOL _hasViewport, _hasScissor;             /* unset: arcturus-engine takes the whole attachment (NULL) */
 	id _indirectArgs;                           /* the next draw is indirect: its words at _indirectOffset of this buffer */
@@ -11235,6 +11239,8 @@ hm_prewarm_start(void)
 	}
 	[_colorTexture release];
 	[_pipeline release];
+	[_tessFactorBuffer release];
+	_tessFactorBuffer = nil;
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
 		[_vsBuffers[i] release];
 		[_fsBuffers[i] release];
@@ -12499,6 +12505,19 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 /* tile shading (setTileBytes:, dispatchThreadsPerTile:, setThreadgroupMemoryLength:offset:atIndex:), function tables,
  * tessellation factor buffers, counter sampling and the object/mesh setters are declared by <MTLRenderCommandEncoder>
  * and refused through -forwardInvocation: (or Metal's own abstract bodies) above, by name */
+
+- (void)setTessellationFactorBuffer:(id)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
+{
+	[_tessFactorBuffer release];
+	_tessFactorBuffer = [buffer retain];
+	_tessFactorOffset = offset;
+	_tessFactorStride = instanceStride;
+}
+
+- (void)setTessellationFactorScale:(float)scale
+{
+	_tessFactorScale = scale;
+}
 
 - (void)endEncoding
 {

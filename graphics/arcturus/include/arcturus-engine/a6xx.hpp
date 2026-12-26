@@ -4613,4 +4613,10 @@ constexpr void uboDescriptor(uint64_t address, uint32_t sizeVec4, uint32_t out[2
     out[1] = uint32_t(address >> 32) | A6XX_UBO_1_SIZE(sizeVec4);
 }
 
+// --- Tessellation registers and packet (Mesa 25.0.7 a6xx.xml / adreno_pm4.xml) ---------------------------------------------
+inline constexpr uint32_t CP_SET_SUBDRAW_SIZE_OP = 0x35u;          // adreno_pm4.xml:498
+inline constexpr uint32_t REG_A6XX_PC_HS_INPUT_SIZE = 0x9801u;     // a6xx.xml:4385
+inline constexpr uint32_t REG_A6XX_PC_TESS_CNTL = 0x9802u;         // a6xx.xml:4390
+inline constexpr uint32_t REG_A6XX_SP_HS_WAVE_INPUT_SIZE = 0xa831u; // a6xx.xml:4855
+
 }  // namespace arcturus::engine::a6xx
