@@ -1581,30 +1581,38 @@ scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint3
 		page->destinations[i].permission = destinations[i].permission;
 	}
 	pa = kvtophys(memory);
-	if (pa >= 0x900000000ull && mpss_dtb_memory != 0 && mpss_dtb_size >= PAGE_SIZE) {
-		/* Stage the parameter page below 0x900000000 (TrustZone rejects high PA); use tail of mpss_dtb_region. */
-		uint64_t stage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - PAGE_SIZE;
-		volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
-		if (stage != NULL) {
-			pa = stage_phys;
-			page->more[0] = source_count * 4;
-			page->more[1] = pa + 128;
-			page->more[2] = destination_count * sizeof(page->destinations[0]);
-			page->more[3] = 0;
-			const uint8_t *src = (const uint8_t *)memory;
-			for (uint64_t i = 0; i < PAGE_SIZE; i++) {
-				stage[i] = src[i];
+	if (pa >= 0x900000000ull) {
+		/* Stage the parameter page below 4 GiB using the top page of lowdma (away from dtb and DSM regions). */
+		uint64_t low_from = 0, stage_phys = 0;
+		uint32_t low_mb = 0;
+		if (PE_parse_boot_argn("lowdma", &low_from, sizeof(low_from)) &&
+		    PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) &&
+		    low_from != 0 && low_mb > 0 && low_from + ((uint64_t)low_mb << 20) <= 0x100000000ull) {
+			stage_phys = trunc_page_64(low_from + ((uint64_t)low_mb << 20) - PAGE_SIZE);
+		}
+		if (stage_phys != 0) {
+			volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+			if (stage != NULL) {
+				pa = stage_phys;
+				page->more[0] = source_count * 4;
+				page->more[1] = pa + 128;
+				page->more[2] = destination_count * sizeof(page->destinations[0]);
+				page->more[3] = 0;
+				const uint8_t *src = (const uint8_t *)memory;
+				for (uint64_t i = 0; i < PAGE_SIZE; i++) {
+					stage[i] = src[i];
+				}
+				settle();
+				result = scm(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
+				ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
+				kmem_free(kernel_map, memory, PAGE_SIZE);
+				if (result != 0 || answer != 0) {
+					printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): the call returns %d, its answer is %#llx\n",
+					    step, what, result, answer);
+					return false;
+				}
+				return true;
 			}
-			settle();
-			result = scm(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
-			ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
-			kmem_free(kernel_map, memory, PAGE_SIZE);
-			if (result != 0 || answer != 0) {
-				printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): the call returns %d, its answer is %#llx\n",
-				    step, what, result, answer);
-				return false;
-			}
-			return true;
 		}
 	}
 	page->more[0] = source_count * 4;                               /* argument 3: the size of the sources */
