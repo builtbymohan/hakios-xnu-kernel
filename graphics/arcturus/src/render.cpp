@@ -1700,6 +1700,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         tableStart(tableCpu);
     }
     memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
+    memset(tableCpu + kTableBlitFlushAt, 0, 4);     // (and before A7xx's PC_CCU_RESOLVE_TS below)
     memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
     /*
      * The slots the stages use, and no more: the table is a piece of a slab, zeroed as the slab was taken
@@ -1787,7 +1788,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
         waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
         if (isA7xx()) {
-            event(stream, PC_CCU_RESOLVE_TS);
+            // PC_CCU_RESOLVE_TS is a 4-word timestamp event (a6xx.hpp:283), NOT a 1-word event()!
+            eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
+            waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
+            stream.waitForIdle();
             event(stream, PC_CCU_INVALIDATE_COLOR);
         }
         event(stream, CACHE_INVALIDATE);
