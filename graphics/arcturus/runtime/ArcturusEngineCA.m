@@ -594,10 +594,13 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	id _heap;
+	NSUInteger _heapOffset;
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (void)darwinSetHeap:(id)heap offset:(NSUInteger)offset;
 - (arcturus_engine_buffer *)darwinBuffer;
 - (void *)contents;
 @end
@@ -626,6 +629,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _iosurfacePlane;
 	id _backingBuffer;                  /* retained MTLBuffer when created as a linear view over buffer bytes */
 	NSUInteger _backingOffset;
+	id _heap;                           /* retained MTLHeap when allocated from an ArcturusHeap */
+	NSUInteger _heapOffset;
 	BOOL _shadow;                       /* the rows are a copy of _iosurface's, refreshed when its seed moves (see below) */
 	uint32_t _shadowSeed;
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
@@ -651,6 +656,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (arcturus_engine_texture *)darwinTexture;
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)darwinSetBackingBuffer:(id)buf offset:(NSUInteger)offset;
+- (void)darwinSetHeap:(id)heap offset:(NSUInteger)offset;
 - (void)darwinShadow:(IOSurfaceRef)surface;
 - (BOOL)darwinIsShadow;
 - (BOOL)darwinIsTurned;
@@ -2112,6 +2118,9 @@ HM_REFUSES_OUT_LOUD
 		[resource release];
 		return nil;
 	}
+	if ([resource respondsToSelector:@selector(darwinSetHeap:offset:)]) {
+		[resource darwinSetHeap:self offset:_used];
+	}
 	_used += size;
 	return resource;
 }
@@ -2138,6 +2147,9 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	HM_ONCE("a placement heap's resource: an allocation of its own, at no offset of a shared one (nothing aliases)\n");
+	if ([resource respondsToSelector:@selector(darwinSetHeap:offset:)]) {
+		[resource darwinSetHeap:self offset:offset];
+	}
 	return resource;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
@@ -5926,8 +5938,16 @@ HM_REFUSES_OUT_LOUD
 		_deallocator(_callerBytes, _callerLength);
 		[_deallocator release];
 	}
+	[_heap release];
 	[_device release];
 	[super dealloc];
+}
+
+- (void)darwinSetHeap:(id)heap offset:(NSUInteger)offset
+{
+	[_heap release];
+	_heap = [heap retain];
+	_heapOffset = offset;
 }
 
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
@@ -5954,8 +5974,8 @@ HM_REFUSES_OUT_LOUD
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (id)heap                                  { return nil; }   /* every buffer is its own allocation; nil is Metal's answer for that */
-- (NSUInteger)heapOffset                    { return 0; }
+- (id)heap                                  { return _heap; }
+- (NSUInteger)heapOffset                    { return _heapOffset; }
 - (BOOL)isAliasable                         { return NO; }
 /* a buffer is its own kernel allocation, as a texture is: there is nothing to alias within (a placement heap's included) */
 - (void)makeAliasable
@@ -6106,6 +6126,8 @@ HM_REFUSES_OUT_LOUD
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
 	}
+	[_heap release];
+	_heap = nil;
 	[_parent release];
 	if (_deallocator != nil) {
 		_deallocator(_deallocBytes, _deallocLength);
@@ -6131,8 +6153,14 @@ HM_REFUSES_OUT_LOUD
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (id)heap                                  { return nil; }
-- (NSUInteger)heapOffset                    { return 0; }
+- (id)heap                                  { return _heap; }
+- (NSUInteger)heapOffset                    { return _heapOffset; }
+- (void)darwinSetHeap:(id)heap offset:(NSUInteger)offset
+{
+	[_heap release];
+	_heap = [heap retain];
+	_heapOffset = offset;
+}
 - (BOOL)isAliasable                         { return NO; }
 
 /* the layout's own bytes, every level and slice of it (the core's plan, which -heapTextureSizeAndAlignWithDescriptor:
