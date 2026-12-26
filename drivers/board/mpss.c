@@ -1581,6 +1581,32 @@ scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint3
 		page->destinations[i].permission = destinations[i].permission;
 	}
 	pa = kvtophys(memory);
+	if (pa >= 0x900000000ull && mpss_dtb_memory != 0 && mpss_dtb_size >= PAGE_SIZE) {
+		/* Stage the parameter page below 0x900000000 (TrustZone rejects high PA); use tail of mpss_dtb_region. */
+		uint64_t stage_phys = (uint64_t)mpss_dtb_memory + mpss_dtb_size - PAGE_SIZE;
+		volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+		if (stage != NULL) {
+			pa = stage_phys;
+			page->more[0] = source_count * 4;
+			page->more[1] = pa + 128;
+			page->more[2] = destination_count * sizeof(page->destinations[0]);
+			page->more[3] = 0;
+			const uint8_t *src = (const uint8_t *)memory;
+			for (uint64_t i = 0; i < PAGE_SIZE; i++) {
+				stage[i] = src[i];
+			}
+			settle();
+			result = scm(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
+			ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
+			kmem_free(kernel_map, memory, PAGE_SIZE);
+			if (result != 0 || answer != 0) {
+				printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): the call returns %d, its answer is %#llx\n",
+				    step, what, result, answer);
+				return false;
+			}
+			return true;
+		}
+	}
 	page->more[0] = source_count * 4;                               /* argument 3: the size of the sources */
 	page->more[1] = pa + 128;                                       /* 4: the destinations */
 	page->more[2] = destination_count * sizeof(page->destinations[0]);   /* 5: their size */
@@ -7565,6 +7591,16 @@ soc_override(void)
 		if (b->ipc.smem_lock != 0) smem_lock.phys = b->ipc.smem_lock;
 		if (b->rpmh.cmd_db != 0) cmd_db_phys = b->rpmh.cmd_db;
 		if (b->rpmh.rsc != 0) rsc.phys = b->rpmh.rsc;
+		if (b->rpmh.rsc == 0x17a20000u) {
+			/* cliffs / chenfeng reserved-memory defaults (verified from live Android DT) */
+			mpss_memory = 0x8bc00000u;
+			mpss_memory_size = 0x0cd00000u;
+			mpss_dtb_memory = 0x98900000u;
+			mpss_dtb_size = 0x00080000u;
+			mpss_dsm_memory = 0x86b00000u;
+			mpss_dsm_size = 0x03700000u;
+			pas_mpss_dtb = 0x26u;
+		}
 	}
 	for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
 		uint32_t phys = 0;
