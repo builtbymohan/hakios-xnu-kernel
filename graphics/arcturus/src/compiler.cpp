@@ -348,6 +348,7 @@ struct Translation {
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
+    uint32_t ssboAddrsUbo = 0;            // 1-based UBO holding lowered compute SSBO GPU VAs (ldg/stg/atomic.g)
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -1158,6 +1159,74 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->variants = v;
     t.shader->variant_count = 1;
     if (nir->info.stage == MESA_SHADER_FRAGMENT && needsQuadHelpers(nir)) nir->info.fs.needs_quad_helper_invocations = true;
+    t.ssboAddrsUbo = 0;
+    if (a6xx::isA7xx() && nir->info.stage == MESA_SHADER_COMPUTE && nir->info.num_ssbos != 0) {
+        // A735: ST6_IBO slot reloads stay latched onto the first buffer written per slot across
+        // invalidations and processes. Lower compute SSBO load/store/atomic ops to 64-bit global
+        // memory instructions (ldg/stg/atomic.g) reading each buffer's GPU VA from a dedicated UBO.
+        const uint32_t addrUbo = nir->info.num_ubos;
+        bool loweredAny = false;
+        nir_foreach_function_impl(impl, nir) {
+            nir_builder b = nir_builder_create(impl);
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr_safe(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                    if (in->intrinsic != nir_intrinsic_load_ssbo &&
+                        in->intrinsic != nir_intrinsic_store_ssbo &&
+                        in->intrinsic != nir_intrinsic_ssbo_atomic &&
+                        in->intrinsic != nir_intrinsic_ssbo_atomic_swap) {
+                        continue;
+                    }
+                    const bool isStore = in->intrinsic == nir_intrinsic_store_ssbo;
+                    nir_def* bufIdx = in->src[isStore ? 1 : 0].ssa;
+                    nir_def* byteOff = in->src[isStore ? 2 : 1].ssa;
+                    if (bufIdx == nullptr || byteOff == nullptr) continue;
+
+                    b.cursor = nir_before_instr(instr);
+                    // UBO offset = slot * 8 (8-byte aligned pair: addr_lo, addr_hi)
+                    nir_def* uboOff = nir_ishl_imm(&b, bufIdx, 3);
+                    nir_def* base2 = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, addrUbo), uboOff,
+                                                  .align_mul = 8, .align_offset = 0,
+                                                  .range_base = 0, .range = static_cast<unsigned int>(nir->info.num_ssbos * 8));
+                    nir_def* base64 = nir_pack_64_2x32(&b, base2);
+                    nir_def* addr64 = nir_iadd(&b, base64, nir_u2u64(&b, byteOff));
+                    nir_def* addr2 = nir_unpack_64_2x32(&b, addr64);
+
+                    if (in->intrinsic == nir_intrinsic_load_ssbo) {
+                        nir_def* ld = nir_load_global_ir3(&b, in->num_components, in->def.bit_size,
+                                                          addr2, nir_imm_int(&b, 0));
+                        nir_def_rewrite_uses(&in->def, ld);
+                        nir_instr_remove(instr);
+                    } else if (in->intrinsic == nir_intrinsic_store_ssbo) {
+                        nir_store_global_ir3(&b, in->src[0].ssa, addr2, nir_imm_int(&b, 0));
+                        nir_instr_remove(instr);
+                    } else if (in->intrinsic == nir_intrinsic_ssbo_atomic) {
+                        nir_def* at = nir_global_atomic_ir3(&b, in->def.bit_size, addr2,
+                                                            in->src[2].ssa,
+                                                            .atomic_op = nir_intrinsic_atomic_op(in));
+                        nir_def_rewrite_uses(&in->def, at);
+                        nir_instr_remove(instr);
+                    } else {
+                        nir_def* at = nir_global_atomic_swap_ir3(&b, in->def.bit_size, addr2,
+                                                                 in->src[3].ssa, in->src[2].ssa,
+                                                                 .atomic_op = nir_intrinsic_atomic_op(in));
+                        nir_def_rewrite_uses(&in->def, at);
+                        nir_instr_remove(instr);
+                    }
+                    loweredAny = true;
+                }
+            }
+            if (loweredAny) {
+                nir_metadata_preserve(impl, nir_metadata_control_flow);
+            }
+        }
+        if (loweredAny) {
+            nir->info.num_ubos += 1;
+            t.ssboAddrsUbo = addrUbo + 1;
+            ir3_optimize_loop(compiler, &t.shader->options.nir_options, nir);
+        }
+    }
     if (ir3_compile_shader_nir(compiler, t.shader, v) != 0) return refuse(why, std::string("ir3 refused ") + t.name());
     phase("ir3_compile_shader_nir");
     {
@@ -1311,6 +1380,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.constantDataOffset = v->info.constant_data_offset;
     k.constantDataSize = v->constant_data_size;
     k.constantDataUbo = cs->consts_ubo.idx >= 0 ? uint32_t(cs->consts_ubo.idx) + 1 : 0;
+    k.ssboAddrsUbo = t.ssboAddrsUbo;
     k.name = out.name.c_str();
     k.source = "";
     return true;

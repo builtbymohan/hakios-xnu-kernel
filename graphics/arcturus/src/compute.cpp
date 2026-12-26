@@ -153,7 +153,29 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (k.numUbos > 31) {
         return refuse(why, std::string(k.name) + " indexes " + n(k.numUbos) + " constant buffers: Metal's buffer table has 31");
     }
+    if (k.ssboAddrsUbo != 0) {
+        // Fill kTableSsboAddrsAt with each SSBO slot's 64-bit GPU VA (lo, hi) for lowered ldg/stg/atomic.g
+        uint32_t* addrs = reinterpret_cast<uint32_t*>(tableCpu + kTableSsboAddrsAt);
+        const uint32_t slots = std::min(k.numSsbos, kMaxIbos);
+        memset(addrs, 0, kMaxIbos * 8);
+        for (uint32_t slot = 0; slot < slots; slot++) {
+            uint64_t a = 0;
+            if (slot < buffers.size() && buffers[slot].buffer != nullptr) {
+                a = buffers[slot].buffer->gpuAddress() + buffers[slot].offset;
+            }
+            addrs[slot * 2 + 0] = uint32_t(a);
+            addrs[slot * 2 + 1] = uint32_t(a >> 32);
+        }
+    }
     for (uint32_t u = 0; u < k.numUbos; u++) {
+        if (k.ssboAddrsUbo != 0 && u == k.ssboAddrsUbo - 1) {
+            uint32_t d[2];
+            const uint32_t vec4s = (std::min(k.numSsbos, kMaxIbos) * 8 + 15) / 16;
+            uboDescriptor(table + kTableSsboAddrsAt, vec4s != 0 ? vec4s : 1, d);
+            ubos.push_back(d[0]);
+            ubos.push_back(d[1]);
+            continue;
+        }
         if (bindings.threadgroupBasesUbo != 0 && u == bindings.threadgroupBasesUbo - 1) {
             // the threadgroup bases: pushed into the constants below (the range must be there), no buffer behind them
             ubos.push_back(0);
@@ -403,6 +425,19 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             }
             ranges.push_back(std::move(g));
             basesPushed = true;
+            continue;
+        }
+        if (k.ssboAddrsUbo != 0 && r.block == k.ssboAddrsUbo - 1) {
+            if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, std::string(k.name) + ": its SSBO address range runs past its constlen");
+            }
+            const uint32_t* addrs = reinterpret_cast<const uint32_t*>(tableCpu + kTableSsboAddrsAt);
+            const uint32_t totalDwords = std::min(k.numSsbos, kMaxIbos) * 2;
+            Range g{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            for (uint32_t d = 0; d < r.sizeDwords; d++) {
+                if (r.startDword + d < totalDwords) g.words[d] = addrs[r.startDword + d];
+            }
+            ranges.push_back(std::move(g));
             continue;
         }
         if (k.constantDataUbo != 0 && r.block == k.constantDataUbo - 1) {

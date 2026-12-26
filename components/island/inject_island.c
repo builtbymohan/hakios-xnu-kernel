@@ -260,6 +260,21 @@ place(const char *args)
 			island_height = height;
 		}
 	}
+	/* Optional live override (no reflash needed): "TOP WIDTH HEIGHT" in /private/var/darwin/island.cfg */
+	{
+		FILE *fp = fopen("/private/var/darwin/island.cfg", "r");
+
+		if (fp != NULL) {
+			int top, width, height;
+
+			if (fscanf(fp, "%d %d %d", &top, &width, &height) == 3 && top >= 0 && width > 0 && height > 0) {
+				island_top = top;
+				island_width = width;
+				island_height = height;
+			}
+			fclose(fp);
+		}
+	}
 	if (!typed(size, "{CGSize=dd}@:") || !typed(inset, "d@:")) {
 		say("darwin: island: SBUISystemApertureLayoutMetrics not as on 27.2: the island where SpringBoard puts it\n");
 		return;

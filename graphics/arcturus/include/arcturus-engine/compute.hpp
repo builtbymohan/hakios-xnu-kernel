@@ -88,6 +88,7 @@ constexpr uint32_t kTableTexSampAt = 6144;      // kMaxTextureSlots * 16 = 512 b
 constexpr uint32_t kTableBorderColorAt = 6784;  // Metal's three border colours (texture.hpp: writeBorderColors)
 constexpr uint32_t kTableHoleAt = 6656;         // 64 bytes nobody addresses: what the hole descriptors point at
 constexpr uint32_t kTableTimestampsAt = 6720;   // the two timestamp words the cache flush writes and waits for
+constexpr uint32_t kTableSsboAddrsAt = 7168;    // up to 64 * 8 = 512 bytes of (lo, hi) SSBO GPU addresses (16-byte aligned)
 // an indirect dispatch's group counts, copied in by the CP from the caller's buffer (which Metal aligns to 4 bytes,
 // and CP_LOAD_STATE6 reads from 16): two vec4s, one under the kernel's own count slot, one under the driver params,
 // each with the word its fourth lane would otherwise overwrite

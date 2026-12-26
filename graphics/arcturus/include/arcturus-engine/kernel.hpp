@@ -176,6 +176,9 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // A735 workaround: 1-based UBO index holding k.numSsbos pairs of (addr_lo, addr_hi) 64-bit GPU addresses
+    // for compute SSBOs lowered to ldg/stg/atomic.g (bypassing latched ST6_IBO slots). 0 when unused.
+    uint32_t ssboAddrsUbo = 0;
 };
 
 } // namespace arcturus::engine
