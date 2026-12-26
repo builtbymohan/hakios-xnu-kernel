@@ -1258,17 +1258,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
             reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
             reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: FULL/FULL, depth=0, color=0xc0000
         } else {
-            if (isA7xx()) {
-        // Restore A7XX sysmem CCU/binning state cleanly (never write A6XX rbCcuCntlSysmem() into A7XX RB_CCU_CNTL!).
-        constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
-        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
-        reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: sysmem FULL/FULL @ 0xc0000
-        reg(stream, 0x00008812u, 0x3ffu);
-        reg(stream, 0x00008e06u, 0x02080000u);
-        reg(stream, 0x000088e4u, 0x0u); // CLEAR_MODE_SYSMEM
-    } else {
-        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
-    }
+            reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
         }
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
@@ -3268,10 +3258,13 @@ namespace {
 bool programRegister(uint32_t reg) {
     using namespace a6xx;
     switch (reg) {
-    case REG_A6XX_HLSQ_INVALIDATE_CMD:
-    case REG_A6XX_SP_VS_CONFIG: case REG_A6XX_HLSQ_VS_CNTL: case REG_A6XX_SP_HS_CONFIG: case REG_A6XX_HLSQ_HS_CNTL:
-    case REG_A6XX_SP_DS_CONFIG: case REG_A6XX_HLSQ_DS_CNTL: case REG_A6XX_SP_GS_CONFIG: case REG_A6XX_HLSQ_GS_CNTL:
-    case REG_A6XX_SP_FS_CONFIG: case REG_A6XX_HLSQ_FS_CNTL:
+    // Include A7XX remapped offsets because pm4::Stream::registers() translates them before appendDeduped/appendGrouped run.
+    case REG_A6XX_HLSQ_INVALIDATE_CMD: case 0xab1fu:
+    case REG_A6XX_SP_VS_CONFIG: case REG_A6XX_HLSQ_VS_CNTL: case 0xa827u:
+    case REG_A6XX_SP_HS_CONFIG: case REG_A6XX_HLSQ_HS_CNTL: case 0xa83fu:
+    case REG_A6XX_SP_DS_CONFIG: case REG_A6XX_HLSQ_DS_CNTL: case 0xa867u:
+    case REG_A6XX_SP_GS_CONFIG: case REG_A6XX_HLSQ_GS_CNTL: case 0xa898u:
+    case REG_A6XX_SP_FS_CONFIG: case REG_A6XX_HLSQ_FS_CNTL: case 0xab03u:
     case REG_A6XX_SP_VS_CTRL_REG0: case REG_A6XX_SP_VS_INSTRLEN: case REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET:
     case REG_A6XX_SP_FS_CTRL_REG0: case REG_A6XX_SP_FS_INSTRLEN: case REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET:
         return true;
