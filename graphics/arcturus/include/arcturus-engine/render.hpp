@@ -53,7 +53,7 @@ struct FormatInfo;
 // plus what the 3D registers read of a vertex or fragment variant; the compute-only fields of its Kernel (localSize,
 // localIdRegid, workGroupIdRegid, numBufs, bufs, numwgConstRegid) stay at their zeros / kNoRegid / kNoConstRegid.
 // (kStageTessEval: a post-tessellation vertex function, compiled and not drawn: no pipeline here has a tessellator)
-enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1, kStageTessEval = 2 };
+enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1, kStageTessEval = 2, kStageTessCtrl = 3 };
 
 constexpr uint32_t kMaxStageInputs = 34;      // ir3_shader_variant::inputs[32 + 2]
 constexpr uint32_t kMaxStageOutputs = 32;     // ir3's outputs[], and the linkage's var[]

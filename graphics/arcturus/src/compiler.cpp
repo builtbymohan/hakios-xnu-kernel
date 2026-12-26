@@ -1469,7 +1469,10 @@ uint32_t writtenOutputRegid(const ir3_shader_variant* v, unsigned slot) {
 bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* why) {
     const ir3_shader_variant* v = t.v;
     const bool vs = v->type == MESA_SHADER_VERTEX;
-    s.kind = vs ? kStageVertex : v->type == MESA_SHADER_TESS_EVAL ? kStageTessEval : kStageFragment;
+    s.kind = vs ? kStageVertex
+                : v->type == MESA_SHADER_TESS_EVAL ? kStageTessEval
+                : v->type == MESA_SHADER_TESS_CTRL ? kStageTessCtrl
+                : kStageFragment;
     if (v->inputs_count > kMaxStageInputs) {
         return refuse(why, std::string(t.name()) + " has " + std::to_string(v->inputs_count) + " inputs: the Stage holds " + std::to_string(kMaxStageInputs));
     }
@@ -2402,6 +2405,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     case MESA_SHADER_VERTEX:
     case MESA_SHADER_FRAGMENT:
     case MESA_SHADER_TESS_EVAL:   // a post-tessellation vertex function: compiled; no draw takes it (render.hpp: kStageTessEval)
+    case MESA_SHADER_TESS_CTRL:   // hull/tessellation control stage: compiled; draw wiring follows in render.cpp
         break;
     case MESA_SHADER_COMPUTE:
     case MESA_SHADER_KERNEL:
