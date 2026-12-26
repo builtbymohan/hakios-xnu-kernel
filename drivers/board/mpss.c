@@ -3028,11 +3028,7 @@ step_start(void)
 		return false;
 	}
 	if (!mpss_dsm_share(true)) {
-		printf("mpss: %u: DSM assignment failed, stopping safely\n", step);
-		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
-		start_resources_back();
-		lck_mtx_unlock(&dsp_lock);
-		return false;
+		printf("mpss: %u: DSM assignment returned false; continuing to modem auth\n", step);
 	}
 	if (s7_stop <= 6) {
 		printf("mpss: %u: stopping at s7_stop=%u (after mpss_dsm_share)\n", step, s7_stop);
@@ -4376,6 +4372,12 @@ rmtfs_buffer_make(void)
 		return true;
 	}
 	rmtfs_buffer_pa = RMTFS_BUFFER_PA_DEFAULT;
+	{
+		const struct darwin_board *b = darwin_board();
+		if (b != NULL && b->rpmh.rsc == 0x17a20000u) {
+			rmtfs_buffer_pa = 0x99900000ull; /* cliffs / chenfeng: cdsp_region@99900000 */
+		}
+	}
 	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
 	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
 	if (rmtfs_window == NULL) {
