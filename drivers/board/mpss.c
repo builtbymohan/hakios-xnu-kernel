@@ -1542,6 +1542,20 @@ struct scm_memory_owner {
 	uint32_t vmid, permission;
 };
 
+static uint64_t
+lowdma_stage_page(unsigned slot_from_top)
+{
+	uint64_t low_from = 0;
+	uint32_t low_mb = 0;
+	if (PE_parse_boot_argn("lowdma", &low_from, sizeof(low_from)) &&
+	    PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) &&
+	    low_from != 0 && low_mb > 0 && low_from + ((uint64_t)low_mb << 20) <= 0x100000000ull &&
+	    ((uint64_t)low_mb << 20) >= (uint64_t)slot_from_top * PAGE_SIZE) {
+		return trunc_page_64(low_from + ((uint64_t)low_mb << 20) - (uint64_t)slot_from_top * PAGE_SIZE);
+	}
+	return 0;
+}
+
 /* TrustZone asked to move memory from one owner to another, as Linux's qcom_scm_assign_mem(). */
 static bool
 scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint32_t *sources, unsigned source_count,
@@ -1583,13 +1597,7 @@ scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint3
 	pa = kvtophys(memory);
 	if (pa >= 0x900000000ull) {
 		/* Stage the parameter page below 4 GiB using the top page of lowdma (away from dtb and DSM regions). */
-		uint64_t low_from = 0, stage_phys = 0;
-		uint32_t low_mb = 0;
-		if (PE_parse_boot_argn("lowdma", &low_from, sizeof(low_from)) &&
-		    PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) &&
-		    low_from != 0 && low_mb > 0 && low_from + ((uint64_t)low_mb << 20) <= 0x100000000ull) {
-			stage_phys = trunc_page_64(low_from + ((uint64_t)low_mb << 20) - PAGE_SIZE);
-		}
+		uint64_t stage_phys = lowdma_stage_page(1);
 		if (stage_phys != 0) {
 			volatile uint64_t *stage = (volatile uint64_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 			if (stage != NULL) {
@@ -2905,10 +2913,14 @@ step_start(void)
 		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
 		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
 		if (dmdt != NULL && db01 != NULL && dsize <= PAGE_SIZE && bsize <= mpss_dtb_size) {
-			uint64_t stage_phys = (mpss_dsm_memory != 0 ? mpss_dsm_memory : 0x86b00000ull);
+			uint64_t stage_phys = lowdma_stage_page(2);
+			if (stage_phys == 0) {
+				stage_phys = (mpss_dsm_memory != 0 ? mpss_dsm_memory : 0x86b00000ull);
+			}
 			volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 			if (stage != NULL) {
 				for (uint64_t i = 0; i < PAGE_SIZE; i++) stage[i] = (i < dsize) ? dmdt[i] : 0;
+				darwin_cache_flush((vm_offset_t)stage, (vm_offset_t)stage + PAGE_SIZE);
 				settle();
 				dr = scm("to take the modem dtb header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss_dtb, stage_phys, 0, 0, &dans);
 				printf("mpss: %u: dtb init(%#llx) ret=%d ans=%#llx\n", step, stage_phys, dr, dans);
@@ -3018,10 +3030,14 @@ step_start(void)
 			int32_t mr = -1;
 			const uint8_t *mmdt = image_file("modem.mdt", &msize, &mown);
 			if (mmdt != NULL && msize <= PAGE_SIZE) {
-				uint64_t mstage_phys = (mpss_dsm_memory != 0 ? (uint64_t)mpss_dsm_memory + 0x10000 : 0x86b10000ull);
+				uint64_t mstage_phys = lowdma_stage_page(3);
+				if (mstage_phys == 0) {
+					mstage_phys = (mpss_dsm_memory != 0 ? (uint64_t)mpss_dsm_memory + 0x10000 : 0x86b10000ull);
+				}
 				volatile uint8_t *mstage = (volatile uint8_t *)ml_io_map_unmappable(mstage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 				if (mstage != NULL) {
 					for (uint64_t i = 0; i < PAGE_SIZE; i++) mstage[i] = (i < msize) ? mmdt[i] : 0;
+					darwin_cache_flush((vm_offset_t)mstage, (vm_offset_t)mstage + PAGE_SIZE);
 					settle();
 					printf("mpss: %u: modem.mdt reloaded sz=%llu magic=%08x\n", step, msize, *(volatile uint32_t *)mstage);
 					mr = scm("to init modem header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, mstage_phys, 0, 0, &mans);
