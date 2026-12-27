@@ -6953,21 +6953,21 @@ step_nas(void)
 	if (option("modem_gps_only")) {
 		announce("open only QMI LOC (GNSS) and wait for service 16 (modem_gps_only=1)");
 		if (darwin_loc_client_open(&loc, &qrtr_ops, loc_changed, NULL) != 0) {
-			printf("mpss: %u: no port for LOC (GNSS)\n", step);
+			tell("mpss: %u: no port for LOC (GNSS)\n", step);
 			return false;
 		}
 		loc_opened = true;
 		began = now_us();
 		while (now_us() - began < wait_seconds * 1000000ull) {
 			if (loc.connected) {
-				printf("mpss: %u: LOC (GNSS) CONNECTED after %llu ms (node %u port %u)\n",
+				tell("mpss: %u: LOC (GNSS) CONNECTED after %llu ms (node %u port %u)\n",
 				    step, (now_us() - began) / 1000, loc.peer_node, loc.peer_port);
 				return true;
 			}
 			sleep_ms(250);
 		}
-		printf("mpss: %u: LOC (GNSS) NOT CONNECTED after %u s\n", step, wait_seconds);
-		return false;
+		tell("mpss: %u: LOC (GNSS) NOT CONNECTED after %u s (keep=%d)\n", step, wait_seconds, keep ? 1 : 0);
+		return keep;
 	}
 	announce("look the modem's services up as they come (they take some 30 s): DMS asked to put the modem online as soon as it is "
 	    "there (modem_online=0: not), NAS asked for the serving system and the signal every second, until the modem is registered "
