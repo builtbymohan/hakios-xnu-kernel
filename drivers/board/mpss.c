@@ -5128,6 +5128,11 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	if (length < 4) {
 		return;
 	}
+	if (option("modem_tftp_off")) {
+		tftp_error(tftp_port, node, port, TFTP_ENOENT, "disabled");
+		tftp_refused++;
+		return;
+	}
 	tftp_requests++;
 	writing = (m[0] << 8 | m[1]) == TFTP_WRQ;
 	if ((m[0] << 8 | m[1]) != TFTP_RRQ && !writing) {
