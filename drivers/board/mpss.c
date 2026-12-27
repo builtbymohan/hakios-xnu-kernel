@@ -1591,24 +1591,25 @@ scm_assign_memory(const char *what, uint64_t address, uint64_t size, const uint3
 			stage_phys = trunc_page_64(low_from + ((uint64_t)low_mb << 20) - PAGE_SIZE);
 		}
 		if (stage_phys != 0) {
-			volatile uint8_t *stage = (volatile uint8_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+			volatile uint64_t *stage = (volatile uint64_t *)ml_io_map_unmappable(stage_phys, PAGE_SIZE, VM_WIMG_WCOMB);
 			if (stage != NULL) {
 				pa = stage_phys;
 				page->more[0] = source_count * 4;
 				page->more[1] = pa + 128;
 				page->more[2] = destination_count * sizeof(page->destinations[0]);
 				page->more[3] = 0;
-				const uint8_t *src = (const uint8_t *)memory;
-				for (uint64_t i = 0; i < PAGE_SIZE; i++) {
+				const uint64_t *src = (const uint64_t *)memory;
+				for (uint64_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); i++) {
 					stage[i] = src[i];
 				}
+				darwin_cache_flush((vm_offset_t)stage, (vm_offset_t)stage + PAGE_SIZE);
 				settle();
 				result = scm(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
 				ml_io_unmap((vm_offset_t)stage, PAGE_SIZE);
 				kmem_free(kernel_map, memory, PAGE_SIZE);
 				if (result != 0 || answer != 0) {
-					printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): the call returns %d, its answer is %#llx\n",
-					    step, what, result, answer);
+					printf("mpss: %u: TRUSTZONE FAILS TO ASSIGN MEMORY (%s): pa=%#llx addr=%#llx sz=%#llx src=%u dst=%u ret=%d ans=%#llx\n",
+					    step, what, pa, address, size, source_count, destination_count, result, answer);
 					return false;
 				}
 				return true;
@@ -1648,9 +1649,24 @@ mpss_dsm_share(bool in)
 		struct scm_memory_owner both[2] = { { VMID_HLOS, VM_PERM_RW }, { VMID_MSS_MSA, VM_PERM_RW } };
 		ok = scm_assign_memory("to share DSM memory with HLOS+MSS", mpss_dsm_memory, mpss_dsm_size, &source, 1, both, 2);
 		if (!ok) {
-			/* Also probe: maybe bootloader already handed DSM to MSS, so try a zero-change check or HLOS->MSS with RWX? */
+			/* Also probe: maybe bootloader already handed DSM to MSS, so try HLOS->MSS with RWX. */
 			struct scm_memory_owner rwx = { VMID_MSS_MSA, 7 };
 			ok = scm_assign_memory("to give DSM memory to MSS (RWX)", mpss_dsm_memory, mpss_dsm_size, &source, 1, &rwx, 1);
+		}
+		if (!ok && mpss_dsm_size > 0x21000u) {
+			/* Diagnostic 4 KiB probes inside DSM (reclaimed immediately if accepted) to separate range vs encoding errors. */
+			uint64_t paddr = (uint64_t)mpss_dsm_memory + 0x20000u;
+			uint32_t hlos = VMID_HLOS, mss = VMID_MSS_MSA;
+			struct scm_memory_owner to_mss = { VMID_MSS_MSA, VM_PERM_RW };
+			struct scm_memory_owner to_hlos = { VMID_HLOS, VM_PERM_RW };
+			struct scm_memory_owner to_both[2] = { { VMID_HLOS, VM_PERM_RW }, { VMID_MSS_MSA, VM_PERM_RW } };
+			if (scm_assign_memory("DSM 4K probe HLOS->MSS", paddr, 0x1000u, &hlos, 1, &to_mss, 1)) {
+				scm_assign_memory("DSM 4K reclaim MSS->HLOS", paddr, 0x1000u, &mss, 1, &to_hlos, 1);
+			}
+			if (scm_assign_memory("DSM 4K probe HLOS->HLOS+MSS", paddr, 0x1000u, &hlos, 1, to_both, 2)) {
+				uint32_t both_src[2] = { VMID_HLOS, VMID_MSS_MSA };
+				scm_assign_memory("DSM 4K reclaim HLOS+MSS->HLOS", paddr, 0x1000u, both_src, 2, &to_hlos, 1);
+			}
 		}
 	}
 	if (ok) {
@@ -4410,67 +4426,39 @@ rmtfs_buffer_make(void)
 static bool
 rmtfs_share(bool in)
 {
-	struct {
-		uint64_t address, size;                 /* +0: the memory */
-		uint64_t pad0[6];
-		uint32_t sources[3];                    /* +64: who has it */
-		uint32_t pad1[13];
-		struct {                                /* +128: who is to have it */
-			uint32_t vmid, permission;
-			uint64_t context;
-			uint32_t context_size, unused;
-		} destinations[3];
-		uint8_t pad2[40];
-		uint64_t more[7];                       /* +240: the arguments beyond the registers */
-	} *page;
-	vm_offset_t memory = 0;
-	uint64_t answer = ~0ull, pa;
-	unsigned sources, destinations;
-	int32_t result;
+	uint32_t sources[3];
+	struct scm_memory_owner destinations[3];
+	unsigned source_count, destination_count;
+	bool ok;
 
 	if (rmtfs_buffer == 0 || rmtfs_shared == in) {
 		return rmtfs_buffer != 0;
 	}
-	if (kmem_alloc(kernel_map, &memory, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		return false;
-	}
-	page = (void *)memory;
-	page->address = rmtfs_buffer_pa;
-	page->size = RMTFS_BUFFER_SIZE;
 	if (in) {
-		page->sources[0] = VMID_HLOS;
-		sources = 1;
-		page->destinations[0].vmid = VMID_HLOS;
-		page->destinations[0].permission = VM_PERM_RW;
-		page->destinations[1].vmid = VMID_MSS_MSA;
-		page->destinations[1].permission = VM_PERM_RW;
-		page->destinations[2].vmid = VMID_NAV;
-		page->destinations[2].permission = VM_PERM_RW;
-		destinations = option("modem_no_nav") ? 2 : 3;
+		sources[0] = VMID_HLOS;
+		source_count = 1;
+		destinations[0].vmid = VMID_HLOS;
+		destinations[0].permission = VM_PERM_RW;
+		destinations[1].vmid = VMID_MSS_MSA;
+		destinations[1].permission = VM_PERM_RW;
+		destinations[2].vmid = VMID_NAV;
+		destinations[2].permission = VM_PERM_RW;
+		destination_count = option("modem_no_nav") ? 2 : 3;
 	} else {
-		page->sources[0] = VMID_HLOS;
-		page->sources[1] = VMID_MSS_MSA;
-		page->sources[2] = VMID_NAV;
-		sources = option("modem_no_nav") ? 2 : 3;
-		page->destinations[0].vmid = VMID_HLOS;
-		page->destinations[0].permission = VM_PERM_RW;
-		destinations = 1;
+		sources[0] = VMID_HLOS;
+		sources[1] = VMID_MSS_MSA;
+		sources[2] = VMID_NAV;
+		source_count = option("modem_no_nav") ? 2 : 3;
+		destinations[0].vmid = VMID_HLOS;
+		destinations[0].permission = VM_PERM_RW;
+		destination_count = 1;
 	}
-	pa = kvtophys(memory);
-	page->more[0] = sources * 4;                                    /* argument 3: the size of the sources */
-	page->more[1] = pa + 128;                                       /* 4: the destinations */
-	page->more[2] = destinations * sizeof(page->destinations[0]);   /* 5: their size */
-	page->more[3] = 0;                                              /* 6: spare */
-	darwin_cache_flush(memory, memory + PAGE_SIZE);
-	settle();
 	announce(in ? "ask TrustZone to let the modem into our buffer for its files (the memory assigned to HLOS and MSS, both "
 	    "read and write)" : "ask TrustZone to take the buffer back from the modem (assigned to HLOS alone)");
-	result = scm(in ? "to share the buffer with the modem" : "to take the buffer back", SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16,
-	    pa + 64, pa + 240, &answer);
-	kmem_free(kernel_map, memory, PAGE_SIZE);
-	if (result != 0 || answer != 0) {
-		printf("mpss: %u: TRUSTZONE DOES NOT %s: the call returns %d, its answer is %#llx\n", step, in ? "SHARE THE BUFFER" :
-		    "TAKE THE BUFFER BACK", result, answer);
+	ok = scm_assign_memory(in ? "to share the buffer with the modem" : "to take the buffer back", rmtfs_buffer_pa,
+	    RMTFS_BUFFER_SIZE, sources, source_count, destinations, destination_count);
+	if (!ok) {
+		printf("mpss: %u: TRUSTZONE DOES NOT %s\n", step, in ? "SHARE THE BUFFER" : "TAKE THE BUFFER BACK");
 		return false;
 	}
 	rmtfs_shared = in;
