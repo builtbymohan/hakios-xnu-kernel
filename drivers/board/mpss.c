@@ -5759,8 +5759,14 @@ ipa_init_driver(void)
 	unsigned at = 7;
 	uint32_t routes = 8;                    /* the route tables' entries the modem may use: indices 0..7 of 15 (Android's driver:
 	                                         * v4_modem_rt_index_hi 7; its log "num_indices 7"); modem_ipa_routes=N */
+	uint32_t ipa_fw = 1;
 	const uint32_t o = ipa_mem_offset;
 
+	PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
+	if (ipa_fw == 0 && !option("modem_ipa_qmi")) {
+		printf("mpss: ipa: skipping INIT_DRIVER (modem_ipa_fw=0)\n");
+		return;
+	}
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
 
 	ipa_transaction = (uint16_t)(ipa_transaction + 1 == 0 ? 1 : ipa_transaction + 1);
