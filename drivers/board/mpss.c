@@ -1163,31 +1163,6 @@ icc_vote(bool rproc, bool crypto)
 	return icc_send(why, all, sizeof(all) / sizeof(all[0]));
 }
 
-static bool
-icc_vote_floor(void)
-{
-	struct mpss_bcm mc0, acv, ce0, sn0, sn3, sh0, sh1;
-	struct mpss_bcm *all[7] = { &mc0, &acv, &ce0, &sn0, &sn3, &sh0, &sh1 };
-
-	if (!mpss_bcm_lookup(&mc0, "MC0", false) || !mpss_bcm_lookup(&acv, "ACV", true) ||
-	    !mpss_bcm_lookup(&ce0, "CE0", false) || !mpss_bcm_lookup(&sn0, "SN0", false) ||
-	    !mpss_bcm_lookup(&sn3, "SN3", false) || !mpss_bcm_lookup(&sh0, "SH0", false) ||
-	    !mpss_bcm_lookup(&sh1, "SH1", true)) {
-		return false;
-	}
-	/* Minimum active bus floor for OpenDuet UFS stability without pinning max DDR/NoC turbo. */
-	mc0.x = mc0.y = 0x100u;
-	acv.x = 0;
-	acv.y = 1u;
-	ce0.x = ce0.y = 0u;
-	sn0.x = sn0.y = 0x100u;
-	sn3.x = sn3.y = 0u;
-	sh0.x = sh0.y = 0x100u;
-	sh1.x = 0;
-	sh1.y = 0u;
-	return icc_send("low UFS/SoC bus floor", all, sizeof(all) / sizeof(all[0]));
-}
-
 /* The IPA's clock, on or off: the BCM "IP0" (dt of Linux: clocks = <&rpmhcc RPMH_IPA_CLK>). */
 static bool
 ipa_clock(bool on)
@@ -3172,13 +3147,13 @@ step_start(void)
 				const struct darwin_board *hb = darwin_board();
 				bool keep_bus = option("modem_keep_bcm") || (hb != NULL && hb->rpmh.rsc == 0x17a20000u);
 				if (keep_bus) {
-					printf("mpss: %u: releasing cx/mss rails and lowering RPMh BCMs to light UFS floor (cliffs)\n", step);
+					printf("mpss: %u: releasing cx/mss rails while keeping rproc_ddr and XO for UFS stability (cliffs)\n", step);
 					if (rails_asked) {
 						rails(0);
 						rails_asked = false;
 					}
-					if (icc_rproc_voted || icc_crypto_voted) {
-						icc_vote_floor();
+					if (icc_crypto_voted) {
+						icc_vote(true, false);
 						icc_crypto_voted = false;
 					}
 				} else {
