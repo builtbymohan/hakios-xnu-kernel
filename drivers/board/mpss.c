@@ -4419,7 +4419,7 @@ rmtfs_buffer_make(void)
 	{
 		const struct darwin_board *b = darwin_board();
 		if (b != NULL && b->rpmh.rsc == 0x17a20000u) {
-			rmtfs_buffer_pa = 0xd3400000ull; /* cliffs / chenfeng: uio0 rmtfs (0x400000 bytes) */
+			rmtfs_buffer_pa = 0x99900000ull; /* cliffs / chenfeng: unused no-map cdsp_region (20 MiB) */
 			rmtfs_buffer_size = 0x400000u;
 		}
 	}
