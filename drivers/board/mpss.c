@@ -7567,6 +7567,11 @@ steps_over(uint32_t done)
 	lck_mtx_lock(&dsp_lock);
 	if (dsp_started && done == last_step && keep) {
 		printf("mpss: THE MODEM STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
+		if (loc_opened) {
+			lck_mtx_unlock(&dsp_lock);
+			nas_start();
+			return;
+		}
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
 	}
