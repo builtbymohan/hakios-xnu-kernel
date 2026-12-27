@@ -6972,9 +6972,8 @@ step_nas(void)
 					seen += qrtr_servers[i].there;
 				}
 				last_lookup = now_us();
-				qrtr_lookup(loc.port, 16, 0, 0);
-				tell("mpss: %u: still waiting for LOC (service 16) at %llu ms (%u QRTR services seen)\n",
-				    step, (last_lookup - began) / 1000, seen);
+				tell("mpss: %u: still waiting for LOC (service 16) at %llu ms (seen=%u qrtr_in=%u qrtr_out=%u)\n",
+				    step, (last_lookup - began) / 1000, seen, qrtr_in, qrtr_out);
 			}
 			sleep_ms(250);
 		}
