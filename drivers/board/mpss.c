@@ -7798,9 +7798,9 @@ darwin_mpss_init(void)
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;
 		keep = true;
-		quiet = true;
-		pause_ms = 0;
-		listen_seconds = is_cliffs ? 3 : 1;
+		quiet = !option("modem_gps_only");
+		pause_ms = is_cliffs ? 500 : 0;
+		listen_seconds = is_cliffs ? 10 : 1;
 		new_from = STEPS + 1;
 		if (kernel_thread_start(whole_thread, NULL, &thread) != KERN_SUCCESS) {
 			printf("mpss: no thread: the modem is not brought up\n");
