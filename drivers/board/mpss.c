@@ -3144,18 +3144,24 @@ step_start(void)
 				printf("mpss: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
 				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
 				lck_mtx_lock(&dsp_lock);
-				if (rails_asked) {
-					rails(0);
-					rails_asked = false;
-				}
-				if (xo_asked) {
-					xo_clock(false);
-					xo_asked = false;
-				}
-				if (icc_rproc_voted || icc_crypto_voted) {
-					icc_vote(false, false);
-					icc_rproc_voted = false;
-					icc_crypto_voted = false;
+				const struct darwin_board *hb = darwin_board();
+				bool keep_bus = option("modem_keep_bcm") || (hb != NULL && hb->rpmh.rsc == 0x17a20000u);
+				if (keep_bus) {
+					printf("mpss: %u: keeping RPMh rails/XO/BCM votes up for UFS/SoC bus stability (cliffs)\n", step);
+				} else {
+					if (rails_asked) {
+						rails(0);
+						rails_asked = false;
+					}
+					if (xo_asked) {
+						xo_clock(false);
+						xo_asked = false;
+					}
+					if (icc_rproc_voted || icc_crypto_voted) {
+						icc_vote(false, false);
+						icc_rproc_voted = false;
+						icc_crypto_voted = false;
+					}
 				}
 				lck_mtx_unlock(&dsp_lock);
 			}
