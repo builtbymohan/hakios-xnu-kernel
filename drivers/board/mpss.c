@@ -1644,6 +1644,15 @@ mpss_dsm_share(bool in)
 	}
 	ok = scm_assign_memory(in ? "to give the modem its DSM memory" : "to take back the modem's DSM memory", mpss_dsm_memory,
 	    mpss_dsm_size, &source, 1, &destination, 1);
+	if (!ok && in) {
+		struct scm_memory_owner both[2] = { { VMID_HLOS, VM_PERM_RW }, { VMID_MSS_MSA, VM_PERM_RW } };
+		ok = scm_assign_memory("to share DSM memory with HLOS+MSS", mpss_dsm_memory, mpss_dsm_size, &source, 1, both, 2);
+		if (!ok) {
+			/* Also probe: maybe bootloader already handed DSM to MSS, so try a zero-change check or HLOS->MSS with RWX? */
+			struct scm_memory_owner rwx = { VMID_MSS_MSA, 7 };
+			ok = scm_assign_memory("to give DSM memory to MSS (RWX)", mpss_dsm_memory, mpss_dsm_size, &source, 1, &rwx, 1);
+		}
+	}
 	if (ok) {
 		mpss_dsm_assigned = in;
 		printf("mpss: %u: %s memory %#x..%#x\n", step, in ? "DSM assigned" : "DSM reclaimed",
@@ -4375,7 +4384,7 @@ rmtfs_buffer_make(void)
 	{
 		const struct darwin_board *b = darwin_board();
 		if (b != NULL && b->rpmh.rsc == 0x17a20000u) {
-			rmtfs_buffer_pa = 0x99900000ull; /* cliffs / chenfeng: cdsp_region@99900000 */
+			rmtfs_buffer_pa = 0xd3400000ull; /* cliffs / chenfeng: uio0 rmtfs (0x400000 bytes) */
 		}
 	}
 	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
