@@ -4333,6 +4333,8 @@ link_stop(void)
 #define RMTFS_INSTANCE          0
 #define RMTFS_SECTOR            512
 #define RMTFS_BUFFER_SIZE       0x280000u       /* dt: reg of qcom,rmtfs_sharedmem@0 */
+static uint32_t rmtfs_buffer_size = RMTFS_BUFFER_SIZE;
+static unsigned rmtfs_share_mode;               /* 0=HLOS+MSS+NAV, 1=HLOS+MSS, 2=MSS */
 #define RMTFS_OPEN              1
 #define RMTFS_CLOSE             2
 #define RMTFS_RW_IOVEC          3
@@ -4413,24 +4415,27 @@ rmtfs_buffer_make(void)
 		return true;
 	}
 	rmtfs_buffer_pa = RMTFS_BUFFER_PA_DEFAULT;
+	rmtfs_buffer_size = RMTFS_BUFFER_SIZE;
 	{
 		const struct darwin_board *b = darwin_board();
 		if (b != NULL && b->rpmh.rsc == 0x17a20000u) {
 			rmtfs_buffer_pa = 0xd3400000ull; /* cliffs / chenfeng: uio0 rmtfs (0x400000 bytes) */
+			rmtfs_buffer_size = 0x400000u;
 		}
 	}
 	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
-	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
+	PE_parse_boot_argn("modem_buffer_size", &rmtfs_buffer_size, sizeof(rmtfs_buffer_size));
+	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, rmtfs_buffer_size, VM_WIMG_WCOMB);
 	if (rmtfs_window == NULL) {
 		printf("mpss: %u: the modem's buffer at %#llx cannot be mapped\n", step, rmtfs_buffer_pa);
 		return false;
 	}
 	rmtfs_buffer = (vm_offset_t)rmtfs_window;
-	for (uint32_t i = 0; i < RMTFS_BUFFER_SIZE; i += 8) {
+	for (uint32_t i = 0; i < rmtfs_buffer_size; i += 8) {
 		*(volatile uint64_t *)(rmtfs_window + i) = 0;
 	}
 	settle();
-	printf("mpss: %u: the modem's buffer: %u bytes at %#llx (the compute DSP's memory, unused here)\n", step, RMTFS_BUFFER_SIZE,
+	printf("mpss: %u: the modem's buffer: %u bytes at %#llx (the compute DSP's memory, unused here)\n", step, rmtfs_buffer_size,
 	    rmtfs_buffer_pa);
 	return true;
 }
@@ -4453,26 +4458,52 @@ rmtfs_share(bool in)
 	if (in) {
 		sources[0] = VMID_HLOS;
 		source_count = 1;
-		destinations[0].vmid = VMID_HLOS;
-		destinations[0].permission = VM_PERM_RW;
-		destinations[1].vmid = VMID_MSS_MSA;
-		destinations[1].permission = VM_PERM_RW;
-		destinations[2].vmid = VMID_NAV;
-		destinations[2].permission = VM_PERM_RW;
-		destination_count = option("modem_no_nav") ? 2 : 3;
+		announce("ask TrustZone to let the modem into our buffer for its files (the memory assigned to HLOS and MSS, both "
+		    "read and write)");
+		ok = false;
+		if (!option("modem_no_nav")) {
+			destinations[0] = (struct scm_memory_owner){ VMID_HLOS, VM_PERM_RW };
+			destinations[1] = (struct scm_memory_owner){ VMID_MSS_MSA, VM_PERM_RW };
+			destinations[2] = (struct scm_memory_owner){ VMID_NAV, VM_PERM_RW };
+			ok = scm_assign_memory("to share the buffer with HLOS+MSS+NAV", rmtfs_buffer_pa, rmtfs_buffer_size, sources, 1,
+			    destinations, 3);
+			if (ok) {
+				rmtfs_share_mode = 0;
+			}
+		}
+		if (!ok) {
+			destinations[0] = (struct scm_memory_owner){ VMID_HLOS, VM_PERM_RW };
+			destinations[1] = (struct scm_memory_owner){ VMID_MSS_MSA, VM_PERM_RW };
+			ok = scm_assign_memory("to share the buffer with HLOS+MSS", rmtfs_buffer_pa, rmtfs_buffer_size, sources, 1,
+			    destinations, 2);
+			if (ok) {
+				rmtfs_share_mode = 1;
+			}
+		}
+		if (!ok) {
+			destinations[0] = (struct scm_memory_owner){ VMID_MSS_MSA, VM_PERM_RW };
+			ok = scm_assign_memory("to give the buffer to MSS", rmtfs_buffer_pa, rmtfs_buffer_size, sources, 1,
+			    destinations, 1);
+			if (ok) {
+				rmtfs_share_mode = 2;
+			}
+		}
 	} else {
-		sources[0] = VMID_HLOS;
-		sources[1] = VMID_MSS_MSA;
-		sources[2] = VMID_NAV;
-		source_count = option("modem_no_nav") ? 2 : 3;
-		destinations[0].vmid = VMID_HLOS;
-		destinations[0].permission = VM_PERM_RW;
+		if (rmtfs_share_mode == 2) {
+			sources[0] = VMID_MSS_MSA;
+			source_count = 1;
+		} else {
+			sources[0] = VMID_HLOS;
+			sources[1] = VMID_MSS_MSA;
+			sources[2] = VMID_NAV;
+			source_count = (rmtfs_share_mode == 0) ? 3 : 2;
+		}
+		destinations[0] = (struct scm_memory_owner){ VMID_HLOS, VM_PERM_RW };
 		destination_count = 1;
+		announce("ask TrustZone to take the buffer back from the modem (assigned to HLOS alone)");
+		ok = scm_assign_memory("to take the buffer back", rmtfs_buffer_pa, rmtfs_buffer_size, sources, source_count,
+		    destinations, destination_count);
 	}
-	announce(in ? "ask TrustZone to let the modem into our buffer for its files (the memory assigned to HLOS and MSS, both "
-	    "read and write)" : "ask TrustZone to take the buffer back from the modem (assigned to HLOS alone)");
-	ok = scm_assign_memory(in ? "to share the buffer with the modem" : "to take the buffer back", rmtfs_buffer_pa,
-	    RMTFS_BUFFER_SIZE, sources, source_count, destinations, destination_count);
 	if (!ok) {
 		printf("mpss: %u: TRUSTZONE DOES NOT %s\n", step, in ? "SHARE THE BUFFER" : "TAKE THE BUFFER BACK");
 		return false;
@@ -4573,9 +4604,9 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		break;
 	case RMTFS_ALLOC_BUFF:
 		value = qmi_tlv(m, length, 2, &size);
-		if (value == NULL || size != 4 || le32(value) > RMTFS_BUFFER_SIZE || rmtfs_buffer == 0 || !rmtfs_shared) {
+		if (value == NULL || size != 4 || le32(value) > rmtfs_buffer_size || rmtfs_buffer == 0 || !rmtfs_shared) {
 			printf("mpss: rmtfs: the modem asks for a buffer of %u bytes: NOT GIVEN (ours is %u, %s)\n", value != NULL && size == 4 ?
-			    le32(value) : 0, RMTFS_BUFFER_SIZE, rmtfs_shared ? "shared" : "NOT SHARED");
+			    le32(value) : 0, rmtfs_buffer_size, rmtfs_shared ? "shared" : "NOT SHARED");
 			result = QMI_RESULT_FAILURE;
 			error = QMI_ERR_INTERNAL;
 			rmtfs_refused++;
@@ -4638,7 +4669,7 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 			uint64_t sector = le32(entries + 1 + 12 * e), physical = le32(entries + 5 + 12 * e), sectors = le32(entries + 9 + 12 * e);
 			uint64_t bytes = sectors * RMTFS_SECTOR;
 
-			if (physical < rmtfs_buffer_pa || physical - rmtfs_buffer_pa + bytes > RMTFS_BUFFER_SIZE ||
+			if (physical < rmtfs_buffer_pa || physical - rmtfs_buffer_pa + bytes > rmtfs_buffer_size ||
 			    sector * RMTFS_SECTOR + bytes > rmtfs_files[file].size) {
 				printf("mpss: rmtfs: %s %llu sectors from %llu of %s at %#llx: OUTSIDE THE FILE OR THE BUFFER\n", write ? "write" :
 				    "read", sectors, sector, rmtfs_files[file].partition, physical);
