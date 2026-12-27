@@ -413,6 +413,8 @@ constexpr uint32_t kBlitFlushValue = 11;
 // the binning pass's cache flush, before the tiles read the visibility streams (fd6's FD6_FLUSH_CACHE after it)
 constexpr uint32_t kTableBinFlushAt = 76;
 constexpr uint32_t kBinFlushValue = 12;
+constexpr uint32_t kTableGmemEntryColorFlushAt = 80;  // A7xx sysmem -> GMEM CCU color flush before RB_CCU_CNTL2 switch
+constexpr uint32_t kTableGmemEntryDepthFlushAt = 84;  // A7xx sysmem -> GMEM CCU depth flush before RB_CCU_CNTL2 switch
 constexpr uint32_t kTableZeroedBytes = 96;        // what tableStart zeroes from kTableTimestampsAt: every word above
 static_assert(kTableMoreClearFlushAt + 4 * (kMaxColorOutputs - 1) <= kTableZeroedBytes, "the Clears' words are zeroed");
 // an occlusion query's two snapshots of the running sample count (RB_SAMPLE_COUNT_ADDR), begin and end, 64 bits each

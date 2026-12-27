@@ -2568,7 +2568,9 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t gmemBudget = isA7xx() ? ((1536u * 1024u) - (3u * 64u * 1024u / 8u)) : kGmemCcuColorOffset;
+    const uint32_t gmemAlign = isA7xx() ? 0xc000u : 0x4000u;
+    const uint32_t top = gmemBudget / gmemAlign * gmemAlign;
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -2733,6 +2735,16 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
     if (isA7xx()) {
+        // Flush and invalidate sysmem CCU caches before moving RB_CCU_CNTL2 from sysmem (depth@0, color@0xc0000)
+        // to GMEM (color@0x17a000); WFI alone does not flush dirty lines out of the CCU.
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableGmemEntryColorFlushAt, 0x474d4531u, false);
+        waitForWord(stream, table + kTableGmemEntryColorFlushAt, 0x474d4531u);
+        eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableGmemEntryDepthFlushAt, 0x474d4532u, false);
+        waitForWord(stream, table + kTableGmemEntryDepthFlushAt, 0x474d4532u);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        event(stream, PC_CCU_INVALIDATE_DEPTH);
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
         // Mesa 25.0.7 fd7_emit_static_binning_regs + fd6_emit_ccu_cntl(gmem=true):
         // keep A7XX_RB_CCU_CNTL at GMEM_FAST_CLEAR_DISABLE (0x1u), switch RB_BLIT_CLEAR_MODE to CLEAR_MODE_GMEM (1),
         // and clear sysmem-only RB_UNKNOWN_8812 / 8E06 / 8007 (sysmem set 8812=0x3ff, 8E06=0x02080000, CLEAR_MODE=0).
@@ -3035,6 +3047,11 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
     if (isA7xx()) {
+        // Invalidate CCU and texture caches after PC_CCU_RESOLVE_TS before moving RB_CCU_CNTL2 back to sysmem.
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        event(stream, PC_CCU_INVALIDATE_DEPTH);
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
         // Restore A7XX sysmem CCU/binning state cleanly (never write A6XX rbCcuCntlSysmem() into A7XX RB_CCU_CNTL!).
         constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
         reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
