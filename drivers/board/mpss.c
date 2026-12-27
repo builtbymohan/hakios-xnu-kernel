@@ -6951,6 +6951,7 @@ step_nas(void)
 	PE_parse_boot_argn("modem_online", &online, sizeof(online));
 	PE_parse_boot_argn("modem_data_wait", &data_wait, sizeof(data_wait));
 	if (option("modem_gps_only")) {
+		uint64_t last_lookup = 0;
 		announce("open only QMI LOC (GNSS) and wait for service 16 (modem_gps_only=1)");
 		if (darwin_loc_client_open(&loc, &qrtr_ops, loc_changed, NULL) != 0) {
 			tell("mpss: %u: no port for LOC (GNSS)\n", step);
@@ -6958,11 +6959,22 @@ step_nas(void)
 		}
 		loc_opened = true;
 		began = now_us();
+		last_lookup = began;
 		while (now_us() - began < wait_seconds * 1000000ull) {
 			if (loc.connected) {
 				tell("mpss: %u: LOC (GNSS) CONNECTED after %llu ms (node %u port %u)\n",
 				    step, (now_us() - began) / 1000, loc.peer_node, loc.peer_port);
 				return true;
+			}
+			if (now_us() - last_lookup >= 5000000ull) {
+				unsigned seen = 0;
+				for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+					seen += qrtr_servers[i].there;
+				}
+				last_lookup = now_us();
+				qrtr_lookup(loc.port, 16, 0, 0);
+				tell("mpss: %u: still waiting for LOC (service 16) at %llu ms (%u QRTR services seen)\n",
+				    step, (last_lookup - began) / 1000, seen);
 			}
 			sleep_ms(250);
 		}
@@ -7788,7 +7800,7 @@ darwin_mpss_init(void)
 		keep = true;
 		quiet = true;
 		pause_ms = 0;
-		listen_seconds = 1;
+		listen_seconds = is_cliffs ? 3 : 1;
 		new_from = STEPS + 1;
 		if (kernel_thread_start(whole_thread, NULL, &thread) != KERN_SUCCESS) {
 			printf("mpss: no thread: the modem is not brought up\n");
