@@ -253,7 +253,14 @@ void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
             uint32_t w[8];
             uint32_t n = count < 8 ? count : 8;
             for (uint32_t i = 0; i < n; ++i) w[i] = words[i];
-            if (ev == 49u) ev = 51u;      // CACHE_INVALIDATE -> A7XX_CACHE_INVALIDATE7
+            if (ev == 49u) {
+                // On A7xx (UniXNU/NativeMetal), CACHE_INVALIDATE7 (51) discards dirty L2 UCHE lines
+                // unless CACHE_CLEAN (49) + CP_WAIT_MEM_WRITES (0x12) precedes it.
+                const uint32_t clean = 49u;
+                append(words_, type7(opcode, 1), &clean, 1);
+                append(words_, type7(0x12u, 0), nullptr, 0);
+                ev = 51u;      // CACHE_INVALIDATE -> A7XX_CACHE_INVALIDATE7
+            }
             else if (ev == 4u) ev = 49u;  // CACHE_FLUSH_TS -> A7XX_CACHE_CLEAN
             else if (ev == 28u) ev = 32u; // PC_CCU_FLUSH_DEPTH_TS -> A7XX_CCU_CLEAN_DEPTH
             else if (ev == 29u) ev = 33u; // PC_CCU_FLUSH_COLOR_TS -> A7XX_CCU_CLEAN_COLOR

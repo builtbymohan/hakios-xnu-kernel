@@ -1314,7 +1314,7 @@ void seedBatchStaticRegs(CommandBuffer::RegShadow& regs, const Options& o) {
         for (const RegWrite& w : kStaticStateTail) regs.hold(w.reg, w.value);
     }
     if (!o.ccuCntl) {
-        regs.hold(REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        regs.hold(REG_A6XX_RB_CCU_CNTL, isA7xx() ? 0x1u : (rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u)));
     }
 }
 
@@ -1769,7 +1769,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // events, then the one wait: the home screen's main pass, 117 draws in 56 tiles, 18.19 ms with a wait before it as
     // well, 17.57 without, its paths the same to the pixel, metal_gmem_cycle=0,1024@20, logs/085911-run.log)
     if (barrier && gmem != nullptr) {
-        if (!o.fbReadBarrierLight) stream.waitForIdle();
+        if (isA7xx()) {
+            // UniXNU/NativeMetal emit_a740_gmem_fb_fetch_barrier: 1-word CCU_RESOLVE_CLEAN (26) before WFI + UCHE inv.
+            event(stream, PC_CCU_RESOLVE_TS);
+            stream.waitForIdle();
+        } else if (!o.fbReadBarrierLight) {
+            stream.waitForIdle();
+        }
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
