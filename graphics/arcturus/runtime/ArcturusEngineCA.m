@@ -10043,6 +10043,18 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
+	(void)options;
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+		 sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+	    destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	destinationBytesPerImage:destinationBytesPerImage];
+}
+
 /* indirect command buffers: every one of those selectors is declared by <MTLBlitCommandEncoder>, so each is refused
  * through -forwardInvocation: with its name and its caller */
 
