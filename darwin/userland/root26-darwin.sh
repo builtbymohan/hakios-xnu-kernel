@@ -112,6 +112,58 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+# shell tools: screenshot/record/ps/top/hexdump/strings/sysctl/ping/netstat/curl/wget/sqlite3/plutil/defaults/unzip/tar/battery
+$DYN -fobjc-arc -framework Foundation -framework IOKit -lsqlite3 -lz -o "$OBJ/shelltools" "$RN/userland/shelltools.m"
+pac_strip "$OBJ/shelltools"
+cp "$OBJ/shelltools" "$T/bin/shelltools"
+for a in screenshot record ps top hexdump strings sysctl ping netstat curl wget fetch sqlite3 plutil defaults unzip tar battery thermal; do ln -sf shelltools "$T/bin/$a"; done
+# wrappers
+cat > "$T/bin/respring" <<'EOS'
+#!/darwin/bin/sh
+/darwin/bin/killall SpringBoard backboardd 2>/dev/null; echo respring sent
+EOS
+cat > "$T/bin/launchctl" <<'EOS'
+#!/darwin/bin/sh
+echo "launchctl: no launchctl binary on this iOS; jobs are rc.jobs lists, use ps/killall/respring"
+EOS
+cat > "$T/bin/dmesg" <<'EOS'
+#!/darwin/bin/sh
+exec /darwin/bin/oslog "$@"
+EOS
+cat > "$T/bin/logstream" <<'EOS'
+#!/darwin/bin/sh
+exec /darwin/bin/oslog "$@"
+EOS
+cat > "$T/bin/wifi" <<'EOS'
+#!/darwin/bin/sh
+exec /darwin/bin/net_test "$@"
+EOS
+cat > "$T/bin/bt" <<'EOS'
+#!/darwin/bin/sh
+exec /darwin/bin/blue_test "$@"
+EOS
+cat > "$T/bin/touch-macro" <<'EOS'
+#!/darwin/bin/sh
+# touch-macro FILE: lines of rwtouch steps, or args passed through
+if [ -f "$1" ]; then while read -r line; do /darwin/bin/rwtouch $line; done < "$1"; else exec /darwin/bin/rwtouch "$@"; fi
+EOS
+cat > "$T/bin/sensor-test" <<'EOS'
+#!/darwin/bin/sh
+echo "sensors: cpu_test + torch_test + blue_test scan"; /darwin/bin/cpu_test; /darwin/bin/torch_test
+EOS
+cat > "$T/bin/camera-test" <<'EOS'
+#!/darwin/bin/sh
+echo "camera: no camera driver yet (fresh start pending); record_test is microphone"; exec /darwin/bin/record_test "$@"
+EOS
+cat > "$T/bin/audio-test" <<'EOS'
+#!/darwin/bin/sh
+exec /darwin/bin/record_test "$@"
+EOS
+chmod 755 "$T/bin/respring" "$T/bin/launchctl" "$T/bin/dmesg" "$T/bin/logstream" "$T/bin/wifi" "$T/bin/bt" "$T/bin/touch-macro" "$T/bin/sensor-test" "$T/bin/camera-test" "$T/bin/audio-test"
+# gputest if built beside the xnu tree
+for g in "$IOS_REPO/../../gpu-test/gputest" "$HOME/Desktop/xnu-uefi/gpu-test/gputest"; do
+  if [ -f "$g" ]; then cp "$g" "$T/bin/gputest"; chmod 755 "$T/bin/gputest"; echo "  gputest included"; break; fi
+done
 cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
@@ -123,9 +175,16 @@ cp "$OBJ/record_test" "$T/bin/record_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
-for p in dropbear scp sh; do
+for p in dropbear scp sh coreutils; do
 	[ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
 done
+if [ -f "$T/bin/coreutils" ]; then
+	chmod 755 "$T/bin/coreutils"
+	for a in ls cat cp mv rm mkdir rmdir touch id pwd env printenv head tail grep wc chmod ln stat df mount killall sleep date uname echo true false which; do
+		ln -sf coreutils "$T/bin/$a"
+	done
+	echo "  coreutils: applets linked in /darwin/bin"
+fi
 if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	mkdir -p "$T/etc/ssh"
 	cp "$OBJ/ssh-keys/authorized_keys" "$OBJ/ssh-keys/dropbear_ed25519_host_key" "$T/etc/ssh/"

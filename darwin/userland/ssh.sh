@@ -101,6 +101,10 @@ tar -xzf "$W/$MKSH.tgz" -C "$W/mksh" --strip-components=1
 (cd "$W/mksh" && CC="$CROSS" CFLAGS=-O2 TARGET_OS=Darwin sh Build.sh -r > build.log 2>&1) || { tail -20 "$W/mksh/build.log" >&2; exit 1; }
 pac_strip "$W/mksh/mksh" "$OBJ/sh"
 
+# ---- coreutils: ls/cat/cp/... multicall for the SSH shell (darwin/userland/coreutils.c) ----------------
+$DYN -O2 -o "$W/coreutils" "$RN/userland/coreutils.c" || { echo "ssh.sh: coreutils did not build" >&2; exit 1; }
+pac_strip "$W/coreutils" "$OBJ/coreutils"
+
 # ---- the keys, when this machine has them ----------------------------------------------------------------
 rm -rf "$OBJ/ssh-keys"
 if [ -f "$KEYS/authorized_keys" ] && [ -f "$KEYS/ssh_host_ed25519_key" ]; then
@@ -111,6 +115,6 @@ if [ -f "$KEYS/authorized_keys" ] && [ -f "$KEYS/ssh_host_ed25519_key" ]; then
 else
 	echo "  ssh: no $KEYS/authorized_keys and ssh_host_ed25519_key: the server is built, and nobody can log in" >&2
 fi
-for p in dropbear scp sh; do
+for p in dropbear scp sh coreutils; do
 	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(stat -c %s "$OBJ/$p" 2>/dev/null || stat -f %z "$OBJ/$p") bytes"
 done
