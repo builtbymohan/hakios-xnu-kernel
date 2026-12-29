@@ -228,21 +228,42 @@ mode_name_init(void)
 	}
 }
 
+static bool idle_hold;
+
 static double
 timeout(id self, SEL selector, double base)
 {
 	double t = original_timeout(self, selector, base);
+	double out = idle_hold && t > 0 ? t + 24 * 60 * 60 : t;
 
-	return t > 0 ? t + 24 * 60 * 60 : t;
+	if (trace) {
+		char line[128];
+
+		snprintf(line, sizeof(line), "darwin: SpringBoard: idle timer base=%.1fs effective=%.1fs -> %.1fs\n",
+		    base, t, out);
+		say(line);
+	}
+	return out;
 }
 
 static void
 idle_timer_init(void)
 {
-	Class timer = objc_getClass("SBBacklightIdleTimer");
-	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
+	char arguments[1024], types[32] = "?", line[160];
+	size_t size = sizeof(arguments);
+	Class timer;
+	Method m;
 
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		arguments[sizeof(arguments) - 1] = '\0';
+		idle_hold = strstr(arguments, "sb_idle_hold=1") != NULL;
+	}
+	if (!idle_hold && !trace) {
+		say("darwin: SpringBoard: native idle timer enabled (lock screen fast sleep, Auto-Lock honored)\n");
+		return;
+	}
+	timer = objc_getClass("SBBacklightIdleTimer");
+	m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
 	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
 		snprintf(line, sizeof(line), "darwin: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
 		say(line);
@@ -250,7 +271,11 @@ idle_timer_init(void)
 	}
 	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
 	method_setImplementation(m, (IMP)timeout);
-	say("darwin: SpringBoard: the idle timer dims and sleeps a day later\n");
+	if (idle_hold) {
+		say("darwin: SpringBoard: sb_idle_hold=1: idle timer dims and sleeps a day later\n");
+	} else {
+		say("darwin: SpringBoard: native idle timer enabled (bl_trace=1 logging active)\n");
+	}
 }
 
 __attribute__((constructor)) static void
@@ -262,8 +287,8 @@ backlight_init(void)
 	Method done;
 	char types[32] = "?", done_types[32] = "?", line[256];
 
-	idle_timer_init();
 	mode_name_init();
+	idle_timer_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;
 	if (m == NULL || done == NULL) {

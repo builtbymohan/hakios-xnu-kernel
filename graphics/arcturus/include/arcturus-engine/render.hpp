@@ -314,6 +314,7 @@ struct RenderPass {
     LoadAction stencilLoad = LoadAction::kDontCare;
     StoreAction stencilStore = StoreAction::kDontCare;
     uint32_t clearStencil = 0;
+    uint64_t lrzGpuAddress = 0;                  // optional GPU VA of LRZ buffer sized to depth->lrzLayout().size (used when Options::lrzEnable)
 };
 
 // MTLDepthStencilDescriptor's depth half, the encoder's state each draw reads: COMPARE an MTLCompareFunction (Never 0,
@@ -451,6 +452,7 @@ struct Options {
     bool renderCntl = true;      // RB_RENDER_CNTL = CCUSINGLECACHELINESIZE(2) (r3d writes 0: renderCntlZero)
     bool renderCntlZero = false;
     bool lrzOff = true;          // GRAS_LRZ_CNTL 0, RB_LRZ_CNTL 0, GRAS_LRZ_BUFFER_BASE/PITCH/FAST_CLEAR_BUFFER_BASE 0
+    bool lrzEnable = false;      // when true with pass.depth != nullptr and pass.lrzGpuAddress != 0, program LRZ for early-Z
     bool programConfig = true;   // HLSQ_INVALIDATE_CMD (vs..fs, gfx_ibo), SP_xS_CONFIG and HLSQ_xS_CNTL for the five stages, SP_IBO_COUNT 0
     bool programVs = true;       // SP_VS_CTRL_REG0, INSTRLEN, the OBJ_START block, HW_STACK_OFFSET, the preload, the immediates
     bool programFs = true;       // the same for the FS

@@ -174,6 +174,74 @@ count_fingers(uint32_t type, uint32_t finger)
 }
 
 extern void darwin_cpufreq_hint(void);         /* board/cpufreq.c */
+extern bool darwin_backlight_is_dark(void);    /* board/backlight.c */
+
+/*
+ * Double-tap to wake when the display is dark (hw.backlight.power == 0).
+ * Enabled by default; boot-arg touch_dt2w=0 (or sysctl kern.darwin.touch_dt2w=0) restores single-tap wake.
+ */
+#define DT2W_WINDOW_MS  450
+#define DT2W_DIST_MAX   8000            /* ~12% of normalized 0..65535 range */
+#define DT2W_PASS_MS    1500            /* let waking tap UP/MOVE pass through while SpringBoard lights panel */
+
+static uint32_t dt2w_enabled = 2;       /* 2: not yet looked up */
+static uint64_t dt2w_last_down;
+static uint32_t dt2w_last_x, dt2w_last_y;
+static uint64_t dt2w_waking_until;
+
+SYSCTL_UINT(_kern_darwin, OID_AUTO, touch_dt2w, CTLFLAG_RW | CTLFLAG_LOCKED, &dt2w_enabled, 0,
+    "1: require double-tap to wake when display is dark");
+
+static bool
+dt2w_on(void)
+{
+	if (dt2w_enabled == 2) {
+		uint32_t on = 1;
+
+		(void)PE_parse_boot_argn("touch_dt2w", &on, sizeof(on));
+		dt2w_enabled = on != 0;
+	}
+	return dt2w_enabled != 0;
+}
+
+static bool
+dt2w_allow(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t now)
+{
+	uint64_t delta_ns, window_ns;
+	uint32_t dx, dy;
+
+	if (!dt2w_on() || (type != DARWIN_TOUCH_DOWN && type != DARWIN_TOUCH_MOVE && type != DARWIN_TOUCH_UP)) {
+		return true;
+	}
+	if (!darwin_backlight_is_dark()) {
+		dt2w_last_down = 0;
+		dt2w_waking_until = 0;
+		return true;
+	}
+	if (dt2w_waking_until != 0 && now < dt2w_waking_until) {
+		return true;
+	}
+	if (type == DARWIN_TOUCH_DOWN && finger == 0) {
+		if (dt2w_last_down != 0) {
+			absolutetime_to_nanoseconds(now - dt2w_last_down, &delta_ns);
+			window_ns = (uint64_t)DT2W_WINDOW_MS * NSEC_PER_MSEC;
+			dx = x > dt2w_last_x ? x - dt2w_last_x : dt2w_last_x - x;
+			dy = y > dt2w_last_y ? y - dt2w_last_y : dt2w_last_y - y;
+			if (delta_ns <= window_ns && dx <= DT2W_DIST_MAX && dy <= DT2W_DIST_MAX) {
+				uint64_t pass;
+
+				dt2w_last_down = 0;
+				clock_interval_to_deadline(DT2W_PASS_MS, NSEC_PER_MSEC, &pass);
+				dt2w_waking_until = pass;
+				return true;
+			}
+		}
+		dt2w_last_down = now;
+		dt2w_last_x = x;
+		dt2w_last_y = y;
+	}
+	return false;
+}
 
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
@@ -211,7 +279,15 @@ uint64_t darwin_touch_last;
 void
 darwin_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	darwin_touch_last = mach_absolute_time();
+	uint64_t now = mach_absolute_time();
+
+	if (!dt2w_allow(type, finger, x, y, now)) {
+		lck_mtx_lock(&touch_lock);
+		count_fingers(type, finger);    /* keep 5-finger emergency exit alive while dark */
+		lck_mtx_unlock(&touch_lock);
+		return;
+	}
+	darwin_touch_last = now;
 	touch_post(type, finger, x, y, true);
 }
 

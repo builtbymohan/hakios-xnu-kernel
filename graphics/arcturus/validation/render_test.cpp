@@ -1067,6 +1067,68 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK(lrz > e.find(CP_DRAW_INDX_OFFSET));   // only the tail's LRZ_FLUSH is left
     }
     {
+        // LRZ enabled with a depth attachment and allocated LRZ buffer:
+        // Less + depth write enables LRZ_WRITE | DIR_WRITE | Z_TEST_ENABLE | DIR(2) | DISABLE_ON_WRONG_DIR
+        Rig lr;
+        auto color = target(lr, 64, 64);
+        auto depth = target(lr, 64, 64, kTextureUsageRenderTarget, PixelFormat::kDepth32Float);
+        CHECK(color != nullptr && depth != nullptr);
+        const auto lrzLayout = depth->lrzLayout();
+        CHECK(lrzLayout.size != 0);
+        constexpr uint64_t kLrzAddr = 0x123456000ull;
+        const uint32_t expectedPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch) |
+                                       A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrzLayout.arrayPitch);
+
+        auto encodeLrz = [&](uint32_t cmp, bool write, bool hasKill, uint32_t depthRegid) {
+            Program p = handProgram();
+            p.fs.hasKill = hasKill;
+            p.fs.depthRegid = depthRegid;
+            RenderPass lp;
+            lp.color0 = color.get();
+            lp.depth = depth.get();
+            lp.lrzGpuAddress = kLrzAddr;
+            Draw ld = d;
+            ld.depth.compare = cmp;
+            ld.depth.write = write;
+            render::Options o;
+            o.lrzEnable = true;
+            return Encoded(lr, p, lp, ld, o);
+        };
+
+        // Less + write + opaque FS
+        Encoded less = encodeLrz(1u, true, false, kRegidNone);
+        CHECK(less.ok);
+        CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_BUFFER_BASE), uint32_t(kLrzAddr));
+        CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_BUFFER_BASE + 1), uint32_t(kLrzAddr >> 32));
+        CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_BUFFER_PITCH), expectedPitch);
+        CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE), 0u);
+        CHECK_EQ(less.reg(REG_A6XX_RB_LRZ_CNTL), A6XX_RB_LRZ_CNTL_ENABLE);
+        const uint32_t expectedLess = A6XX_GRAS_LRZ_CNTL_ENABLE | A6XX_GRAS_LRZ_CNTL_LRZ_WRITE |
+                                      A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE | A6XX_GRAS_LRZ_CNTL_DIR(2u) |
+                                      A6XX_GRAS_LRZ_CNTL_DIR_WRITE | A6XX_GRAS_LRZ_CNTL_DISABLE_ON_WRONG_DIR |
+                                      A6XX_GRAS_LRZ_CNTL_Z_FUNC(adreno_compare_func(1u));
+        CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_CNTL), expectedLess);
+
+        // GreaterEqual + write sets GREATER and DIR(1)
+        Encoded ge = encodeLrz(6u, true, false, kRegidNone);
+        CHECK(ge.ok);
+        CHECK_EQ(ge.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_GREATER, A6XX_GRAS_LRZ_CNTL_GREATER);
+        CHECK_EQ(ge.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_DIR__MASK, A6XX_GRAS_LRZ_CNTL_DIR(1u));
+
+        // Fragment discard (hasKill) drops LRZ_WRITE / DIR_WRITE while keeping early-Z test
+        Encoded kill = encodeLrz(1u, true, true, kRegidNone);
+        CHECK(kill.ok);
+        CHECK_EQ(kill.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_ENABLE, A6XX_GRAS_LRZ_CNTL_ENABLE);
+        CHECK_EQ(kill.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_LRZ_WRITE, 0u);
+        CHECK_EQ(kill.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_DIR_WRITE, 0u);
+
+        // Always compare disables LRZ for the draw
+        Encoded always = encodeLrz(7u, true, false, kRegidNone);
+        CHECK(always.ok);
+        CHECK_EQ(always.reg(REG_A6XX_GRAS_LRZ_CNTL), 0u);
+        CHECK_EQ(always.reg(REG_A6XX_RB_LRZ_CNTL), 0u);
+    }
+    {
         Encoded e = with([](render::Options& o) { o.programConfig = false; });
         CHECK_EQ(e.reg(REG_A6XX_HLSQ_VS_CNTL), Encoded::kNone);
         CHECK_EQ(e.reg(REG_A6XX_SP_FS_CONFIG), Encoded::kNone);

@@ -1266,7 +1266,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
     // registers below, since it is the LRZ it flushes
-    if (o.lrzOff) {
+    if (o.lrzOff || o.lrzEnable) {
         event(stream, LRZ_FLUSH);
     }
     // 3. pass begin (tu6_sysmem_render_begin, tu_cmd_buffer.cc:2093-2142; fd6_emit_sysmem_prep, fd6_gmem.cc:2020-2056):
@@ -1880,9 +1880,23 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
         }
     }
-    // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
-    // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
-    if (o.lrzOff) {
+    // 8. LRZ: when o.lrzEnable is on with a depth attachment and allocated LRZ buffer, program the buffer base/pitch
+    // per pass (and GRAS_LRZ_CNTL/RB_LRZ_CNTL per draw below). Fast-clear metadata stays off (base 0) until wired.
+    // Otherwise keep LRZ off (tu_lrz.cc:936-944 via a zero state; fd6 emit_lrz, fd6_gmem.cc:250-260).
+    const Texture::LrzLayout lrzLayout = (o.lrzEnable && pass.lrzGpuAddress != 0 && pass.depth != nullptr)
+                                             ? pass.depth->lrzLayout()
+                                             : Texture::LrzLayout{};
+    const bool useLrz = lrzLayout.size != 0;
+    if (useLrz) {
+        if (a6xx::isA7xx()) {
+            reg(sLrz, REG_A7XX_GRAS_LRZ_CNTL2, 0);
+            reg(sLrz, REG_A7XX_RB_LRZ_CNTL2, 0);
+        }
+        const uint32_t lrzPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch) |
+                                  A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrzLayout.arrayPitch);
+        regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE,
+             {uint32_t(pass.lrzGpuAddress), uint32_t(pass.lrzGpuAddress >> 32), lrzPitch, 0u, 0u});
+    } else if (o.lrzOff) {
         reg(sLrz, REG_A6XX_GRAS_LRZ_CNTL, 0);
         reg(sLrz, REG_A6XX_RB_LRZ_CNTL, 0);
         if (a6xx::isA7xx()) {
@@ -2266,6 +2280,31 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                                          (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
                                          A6XX_RB_DEPTH_CNTL_ZFUNC(adreno_compare_func(draw.depth.compare));
         regs(stream, REG_A6XX_RB_DEPTH_PLANE_CNTL, {A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode), depthCntl});   // ..., RB_DEPTH_CNTL
+        if (useLrz) {
+            uint32_t dir = 0u;
+            bool greater = false;
+            if (draw.depth.compare == 1u || draw.depth.compare == 3u) {         // Less / LessEqual
+                dir = 2u;
+            } else if (draw.depth.compare == 4u || draw.depth.compare == 6u) {  // Greater / GreaterEqual
+                dir = 1u;
+                greater = true;
+            }
+            uint32_t grasLrz = 0u;
+            uint32_t rbLrz = 0u;
+            if (dir != 0u && fs.depthRegid == kRegidNone) {
+                const bool lrzWrite = depthTest && draw.depth.write && !fs.hasKill && !stencilWrites;
+                grasLrz = A6XX_GRAS_LRZ_CNTL_ENABLE |
+                          A6XX_GRAS_LRZ_CNTL_DIR(dir) |
+                          A6XX_GRAS_LRZ_CNTL_DISABLE_ON_WRONG_DIR |
+                          A6XX_GRAS_LRZ_CNTL_Z_FUNC(adreno_compare_func(draw.depth.compare));
+                if (depthTest) grasLrz |= A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE;
+                if (lrzWrite) grasLrz |= A6XX_GRAS_LRZ_CNTL_LRZ_WRITE | A6XX_GRAS_LRZ_CNTL_DIR_WRITE;
+                if (greater) grasLrz |= A6XX_GRAS_LRZ_CNTL_GREATER;
+                rbLrz = A6XX_RB_LRZ_CNTL_ENABLE;
+            }
+            reg(stream, REG_A6XX_GRAS_LRZ_CNTL, grasLrz);
+            reg(stream, REG_A6XX_RB_LRZ_CNTL, rbLrz);
+        }
         regs(stream, REG_A6XX_GRAS_SU_DEPTH_CNTL, {depthTest && pass.depth != nullptr ? A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE : 0u,
                                                   st.enabled ? A6XX_GRAS_SU_STENCIL_CNTL_STENCIL_ENABLE : 0u});   // ..., GRAS_SU_STENCIL_CNTL
         reg(stream, REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL, A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(zmode));

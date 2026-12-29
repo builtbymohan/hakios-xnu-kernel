@@ -383,12 +383,13 @@ int_clear(uint32_t bits)
  */
 static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
+static volatile uint32_t dcs_sleep;     /* 1: send MIPI DCS 0x28/0x29 on off/on (opt-in: bl_dcs_sleep=1) */
+static volatile bool panel_display_off; /* true after DCS Display Off (0x28) was sent */
 
 static bool
-dcs_send(uint32_t raw)
+dcs_send_words(const uint32_t *words, unsigned n, uint32_t length, const char *what, uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 	uint64_t began = now_us();
 
@@ -455,7 +456,7 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
+		say("backlight: dcs: %s %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, raw, rd(dsi + DSI_INT_CTRL),
 		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
 		return false;
 	}
@@ -463,11 +464,29 @@ dcs_send(uint32_t raw)
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s %u (int %#x)\n", what, raw, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	(void)began;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+
+	return dcs_send_words(words, n, length, "brightness", raw);
+}
+
+/* MIPI DCS short write with no parameters (0x28 Display Off, 0x29 Display On) */
+static bool
+dcs_send_cmd(uint8_t cmd, const char *what)
+{
+	uint32_t word = 0x05u | ((uint32_t)cmd << 8);
+
+	return dcs_send_words(&word, 1, 4, what, cmd);
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -481,6 +500,13 @@ apply(uint32_t level)
 	case BL_DCS: {
 		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
 
+		if (panel_display_off) {
+			if (broken || !dcs_send_cmd(0x29, "display-on")) {
+				return false;
+			}
+			panel_display_off = false;
+			shown_raw = 0xffffffffu;        /* always re-send brightness after Display On */
+		}
 		if (raw == shown_raw) {
 			break;
 		}
@@ -518,13 +544,18 @@ apply_dark(void)
 	shown_level = 0;
 	switch (profile.backend) {
 	case BL_DCS:
-		if (shown_raw == 0) {
-			break;
+		if (shown_raw != 0) {
+			if (broken || !dcs_send(0)) {
+				return false;
+			}
+			shown_raw = 0;
 		}
-		if (broken || !dcs_send(0)) {
-			return false;
+		if (dcs_sleep && !panel_display_off) {
+			if (broken || !dcs_send_cmd(0x28, "display-off")) {
+				return false;
+			}
+			panel_display_off = true;
 		}
-		shown_raw = 0;
 		break;
 	case BL_SOFT:
 		if (soft_dim != 0) {
@@ -630,6 +661,13 @@ darwin_backlight_soft(void)
 	return profile.backend == BL_SOFT;
 }
 
+/* true while Darwin has turned the display off (hw.backlight.power == 0) */
+bool
+darwin_backlight_is_dark(void)
+{
+	return power == 0;
+}
+
 /* ... how much of a pixel to keep (256: all), and whom to tell when that changes */
 uint32_t
 darwin_backlight_dim(void)
@@ -695,6 +733,8 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		automatic = value;
 	} else if (arg1 == &power) {
 		power = value > 2 ? 1 : value;
+	} else if (arg1 == &dcs_sleep) {
+		dcs_sleep = value != 0;
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
@@ -709,6 +749,8 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_AN
     __DEVOLATILE(void *, &automatic), 0, sysctl_level, "IU", "automatic brightness");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &power), 0, sysctl_level, "IU", "the display: 0 off, 1 on, 2 dimmed");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, dcs_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &dcs_sleep), 0, sysctl_level, "IU", "1: send MIPI DCS Display Off/On (0x28/0x29) on sleep/wake");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, lux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &ambient_mlx), 0, sysctl_level, "IU", "ambient light, thousandths of a lux");
 SYSCTL_UINT(_hw_backlight, OID_AUTO, shown, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &shown_level), 0,
@@ -752,6 +794,9 @@ darwin_backlight_init(void)
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
+	if (PE_parse_boot_argn("bl_dcs_sleep", &value, sizeof(value))) {
+		dcs_sleep = value != 0;
+	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
 	if (profile.backend == BL_DCS) {
@@ -782,6 +827,9 @@ darwin_backlight_quiesce(void)
 {
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
+	}
+	if (panel_display_off && dcs_send_cmd(0x29, "display-on")) {
+		panel_display_off = false;
 	}
 	if (dcs_send(profile.raw_restore)) {
 		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
