@@ -621,6 +621,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
+	BOOL _memorylessSampled;            /* ...but sampled/blitted from after a pass once: its store is then honoured (below) */
 	BOOL _poolable;                     /* ... and made by arcturus_engine_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
 	BOOL _allowGPUOptimizedContents;    /* the descriptor's word; the layout is linear either way */
@@ -689,6 +690,8 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
+- (BOOL)darwinMemorylessSampled;  /* sampled after a pass: a later pass reads what an earlier one stored */
+- (void)darwinNoteSampled;        /* a draw/dispatch/blit/useResource reads it: refresh its shadow, keep its store */
 - (void)darwinKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)darwinAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)darwinAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
@@ -800,7 +803,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 	NSMutableArray *due = [NSMutableArray array];
 
 	[_lock lock];
-	_value = value;
+	if (value > _value) _value = value;   /* a signal never moves an event backwards */
 	for (NSArray *l in [[_listeners copy] autorelease]) {
 		if ([[l objectAtIndex:0] unsignedLongLongValue] <= value) {
 			[due addObject:l];
@@ -1478,6 +1481,9 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index
 {
 	uint64_t *w = [self darwinSlot:index element:0];
+	/* an argument-buffer texture is read through its id alone at draw time: refresh/record now, and the
+	 * encoder's useResource:/draw refresh covers a surface that finishes after this encoding */
+	if ([texture isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)texture darwinNoteSampled];
 	if (w != NULL) *w = texture != nil ? [(id<MTLTexture>)texture gpuResourceID]._impl : 0;
 }
 
@@ -3234,9 +3240,13 @@ ca_prof_start(void)
  * widgets' pictures are let go of, and as the application closes they are drawn again -- on the processor that took
  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
  * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithDarwinQueue:]).
+ *
+ * And chronod, which hosts the widget extensions themselves: WidgetRenderer draws the widgets it is handed, but a widget
+ * whose own extension had to run -- a scroll of the widgets page -- came out blank with no device, and a lock and unlock,
+ * which redraws them from WidgetRenderer's snapshots, put them back (29.12, with metal_gmem=0 and =1 alike).
  */
 #define HM_POSTERS      "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,PhotosPosterProvider,ClockPosterExtension"
-#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,chronod,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3445,6 +3455,42 @@ hmd_unstick(void *layer, uint64_t blocked_ms)
 	}
 }
 
+/* One line per 4 s in which anything moved, per process: whether the widgets that came out blank were given a drawable
+ * at all, and whether what they drew was presented. A nextDrawable that returned nil was counted into hmd_nil and never
+ * printed, so a starved pool and a healthy one were the same in the log -- and a layer whose drawable was got but never
+ * presented keeps showing what it showed before, which is what a blank widget that only a lock and an unlock redraws
+ * looks like from the outside (29.12). */
+static void
+hmd_stats(void)
+{
+	static uint64_t ticks, last[5];
+	uint64_t now[5], i;
+
+	if (++ticks % 16 != 0) {   /* (250 ms a tick) */
+		return;
+	}
+	now[0] = atomic_load(&hmd_calls);
+	now[1] = atomic_load(&hmd_got);
+	now[2] = atomic_load(&hmd_nil);
+	now[3] = atomic_load(&hmd_presented);
+	now[4] = atomic_load(&hmd_waits);
+	for (i = 0; i < 5; i++) {
+		if (now[i] != last[i]) {
+			break;
+		}
+	}
+	if (i == 5) {
+		return;
+	}
+	for (i = 0; i < 5; i++) {
+		last[i] = now[i];
+	}
+	hm_print("drawables: %llu calls, %llu got, %llu nil, %llu presented; %llu waits over 4 ms, longest %llu ms, %llu unstuck\n",
+	    (unsigned long long)now[0], (unsigned long long)now[1], (unsigned long long)now[2], (unsigned long long)now[3],
+	    (unsigned long long)now[4], (unsigned long long)(atomic_load(&hmd_longest_us) / 1000),
+	    (unsigned long long)atomic_load(&hmd_unstuck));
+}
+
 static void
 hmd_tick(void)
 {
@@ -3452,6 +3498,7 @@ hmd_tick(void)
 	uint64_t since = atomic_load(&hmd_inflight_since), now = mach_absolute_time(), blocked_ms = 0;
 	void *layer;
 
+	hmd_stats();
 	os_unfair_lock_lock(&hmd_lock);
 	layer = hmd_layer != NULL ? (void *)CFRetain((CFTypeRef)hmd_layer) : NULL;
 	os_unfair_lock_unlock(&hmd_lock);
@@ -6130,6 +6177,20 @@ HM_REFUSES_OUT_LOUD
 @implementation ArcturusTexture
 
 - (BOOL)darwinMemoryless { return _memoryless; }
+- (BOOL)darwinMemorylessSampled { return _memorylessSampled || (_parent != nil && [_parent darwinMemorylessSampled]); }
+/* The compositor's damage path in this plug-in: a texture bound early (argument buffer, useResource, an encoder
+ * made before the widget finished) must still see the surface as it is when the work that reads it is encoded,
+ * not as it was when it was bound -- bound while WidgetRenderer's white placeholder was current, refreshed only
+ * at bind time, it sampled white until a lock/unlock forced a whole new frame (29.12: page 13.2% / scroll 20.2% /
+ * top 13.6% white after the seed-at-completion fix, Search 42.9%). Every read path calls this at encode time;
+ * the seed check inside makes it a compare when nothing moved. It also records that a memoryless texture is
+ * read after its pass (a backdrop/blur), so hm_read_render_pass stops discarding its store. */
+- (void)darwinNoteSampled
+{
+	_memorylessSampled = YES;
+	if (_parent != nil) [_parent darwinNoteSampled];
+	[self darwinRefreshShadow];
+}
 
 - (void)darwinKeepMemoryAs:(const unsigned *)shape
 {
@@ -6458,6 +6519,16 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
 		return;
 	}
+	/* A writer that finishes while the copy runs (its unlock/completion bumps the seed) leaves the copy half
+	 * placeholder, half picture; recording the pre-copy seed only fixed it on some later frame, and with no
+	 * damage notification there may be no later frame -- the widget stayed white until lock/unlock. Copy again
+	 * while the seed moves under us (bounded: a surface written continuously still returns, seed unrecorded
+	 * past what was copied, so the next read retries). */
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+	seed = IOSurfaceGetSeed(_iosurface);
+	if (seed == _shadowSeed) {
+		return;
+	}
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
 		return;
 	}
@@ -6482,6 +6553,10 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
 	hm_fps_shadow(YES, hm_now() - began);
+	if (IOSurfaceGetSeed(_iosurface) == seed) {
+		return;
+	}
+	}
 }
 
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
@@ -6567,6 +6642,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	view->_usage = _usage;
 	view->_askedOptions = _askedOptions;
 	view->_memoryless = _memoryless;
+	view->_memorylessSampled = _memorylessSampled;
 	view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
 	view->_uniqueIdentifier = hm_next_resource_id();
 	if (_iosurface != NULL) {
@@ -7692,7 +7768,11 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 			/* A memoryless texture is not kept past its pass, whatever the store action says: in GMEM it is not
 			 * stored. CoreAnimation's main pass has two (RGBA16Float and its path mask, R32Float) and stores both,
 			 * 12 bytes a pixel, 18 MB a frame out of the tiles for nothing */
-			if ([(ArcturusTexture *)t darwinMemoryless] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
+			/* ...unless something samples it after the pass (backdrop/blur reads attachment 1/2 in a later
+			 * pass or command buffer): discarding the store then leaves that read on stale/white memory, and
+			 * no in-pass goesOn can save a read in another buffer. First frame may still discard; once a read
+			 * is seen (darwinNoteSampled) every later frame stores. */
+			if ([(ArcturusTexture *)t darwinMemoryless] && ![(ArcturusTexture *)t darwinMemorylessSampled] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
 				HM_ONCE("a memoryless colour attachment asked to be stored: not stored, as ArcturusEngine keeps nothing of one past its pass\n");
 				store = 0;
 			}
@@ -7820,7 +7900,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 		pass->depth_load_action = (unsigned)[da loadAction];
 		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
 		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
-		if ([(ArcturusTexture *)depth darwinMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		if ([(ArcturusTexture *)depth darwinMemoryless] && ![(ArcturusTexture *)depth darwinMemorylessSampled] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {
@@ -7829,7 +7909,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 		pass->stencil = [(ArcturusTexture *)stencil darwinTexture];
 		pass->stencil_load_action = (unsigned)[sa loadAction];
 		pass->stencil_store_action = [sa storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[sa storeAction];
-		if ([(ArcturusTexture *)stencil darwinMemoryless] && (hm_gmem_off() & 4096) == 0) pass->stencil_store_action = (unsigned)MTLStoreActionDontCare;
+		if ([(ArcturusTexture *)stencil darwinMemoryless] && ![(ArcturusTexture *)stencil darwinMemorylessSampled] && (hm_gmem_off() & 4096) == 0) pass->stencil_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_stencil = [sa clearStencil] & 0xff;
 	}
 	/* (metal_fps: each new shape of a multisample or depth pass said once, 16 of them -- what a pass in tiles would load,
@@ -7919,6 +7999,23 @@ hm_spend_clears(struct arcturus_engine_render_pass *pass)
 	}
 }
 
+/* A blit/useResource read or write of a shadow texture, which until now neither refreshed the copy nor wrote
+ * it back (only render targets and compute setTexture: did): a widget surface blitted into a backdrop sampled
+ * the white placeholder, and one blitted into never reached its surface/seed at all. */
+static void hm_shadow_target(id t, id<MTLCommandBuffer> cb);
+static void
+hm_shadow_blit(id t, id<MTLCommandBuffer> cb, BOOL written)
+{
+	if (t == nil || ![t isKindOfClass:[ArcturusTexture class]]) {
+		return;
+	}
+	if (written) {
+		hm_shadow_target(t, cb);
+	} else {
+		[(ArcturusTexture *)t darwinNoteSampled];
+	}
+}
+
 /* A surface drawn into through a copy of its rows (-darwinShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
 static void
@@ -7951,6 +8048,11 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 static void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
+	/* depth/stencil shadows were never refreshed or written back: a Load read the copy as first made */
+	hm_shadow_target([[d depthAttachment] texture], cb);
+	if ([[d stencilAttachment] texture] != [[d depthAttachment] texture]) {
+		hm_shadow_target([[d stencilAttachment] texture], cb);
+	}
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
 		MTLStoreAction a = [c storeAction];
@@ -9562,6 +9664,15 @@ hm_buffer_of(id self, id object, const char *what)
  * caches before a dispatch and flushes them after it, so what a blit wrote is what the next dispatch reads. */
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)resource darwinNoteSampled];
+	(void)usage;
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 
 /* a texture of this device, or a refusal by name (the command buffer ends in error) */
 static arcturus_engine_texture *
@@ -9593,6 +9704,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	hm_shadow_blit(sourceTexture, (id<MTLCommandBuffer>)_commandBuffer, NO);
+	hm_shadow_blit(destinationTexture, (id<MTLCommandBuffer>)_commandBuffer, YES);
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
@@ -9649,6 +9762,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_texture *t = hm_blit_texture(cb, texture, "texture");
 
+	hm_shadow_blit(texture, (id<MTLCommandBuffer>)_commandBuffer, NO);
+	hm_shadow_blit(texture, (id<MTLCommandBuffer>)_commandBuffer, YES);
 	if (t != NULL && arcturus_engine_cb_generate_mipmaps(cb, t) != 0) {
 		hm_print("refused: generateMipmaps of a %lux%lu texture of %lu levels: %s\n", (unsigned long)[texture width],
 			 (unsigned long)[texture height], (unsigned long)[texture mipmapLevelCount], arcturus_engine_error());
@@ -9710,6 +9825,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_buffer *from = hm_buffer_of(self, sourceBuffer, "source");
 	arcturus_engine_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+	if (to != NULL) hm_shadow_blit(destinationTexture, (id<MTLCommandBuffer>)_commandBuffer, YES);
 	arcturus_engine_buffer *staging;
 	arcturus_engine_texture *rows;
 	uint64_t pitch;
@@ -9828,6 +9944,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_texture *from = hm_blit_texture(cb, sourceTexture, "source");
 	arcturus_engine_buffer *to = from != NULL ? hm_buffer_of(self, destinationBuffer, "destination") : NULL;
+	if (to != NULL) hm_shadow_blit(sourceTexture, (id<MTLCommandBuffer>)_commandBuffer, NO);
 	arcturus_engine_buffer *staging;
 	arcturus_engine_texture *rows;
 	uint64_t pitch;
@@ -10064,7 +10181,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	_textures[index] = texture;
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
-	[(ArcturusTexture *)texture darwinRefreshShadow];
+	[(ArcturusTexture *)texture darwinNoteSampled];
 	if ([(ArcturusTexture *)texture darwinIsShadow] && ([(ArcturusTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
 		ArcturusTexture *written = [(ArcturusTexture *)texture retain];
 		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -10192,6 +10309,8 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		offsets[i] = _offsets[i];
 	}
 	for (unsigned i = 0; i < _highestTexture; i++) {
+		/* bound before the surface finished: refresh at dispatch, not only at bind (darwinNoteSampled) */
+		if (_textures[i] != nil) [_textures[i] darwinNoteSampled];
 		textures[i] = _textures[i] != nil ? [_textures[i] darwinTexture] : NULL;
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
@@ -10256,8 +10375,15 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; }
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)resource darwinNoteSampled];
+	(void)usage;
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 
@@ -11477,7 +11603,7 @@ hm_prewarm_start(void)
 	if (vertex) {
 		_vsTexDirty = YES;
 	}
-	[(ArcturusTexture *)texture darwinRefreshShadow];
+	[(ArcturusTexture *)texture darwinNoteSampled];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -12168,9 +12294,21 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
 	  baseInstance:(NSUInteger)baseInstance
 {
+	/* bound before the surface finished (argument buffer / early bind): refresh at the draw (darwinNoteSampled) */
+	for (unsigned i = 0; i < _fsHighestTexture; i++) if (_fsTextures[i] != nil) [_fsTextures[i] darwinNoteSampled];
+	for (unsigned i = 0; i < _vsHighestTexture; i++) if (_vsTextures[i] != nil) [_vsTextures[i] darwinNoteSampled];
 	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _refused[0] == '\0' &&
 	    [self darwinPathDraw:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:baseInstance]) {
 		return;
+	}
+	/* A mask-writing draw the map cannot follow -- indexed or indirect, so darwinPathDraw never saw it -- must
+	 * still mark the map, or a later path_blit is cut to where the map thinks the mask is and the rest of the
+	 * picture is left white. Filling the map only costs the cut, never correctness. */
+	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && (indexBuffer != nil || _indirectArgs != nil) &&
+	    (([_pipeline darwinColorWrites] >> CA_PATHS_MASK) & 1) != 0) {
+		ca_paths_fill(&_mask);
+		hm_paths_stat.fills++;
+		strlcpy(hm_paths_stat.fillBy, "(indexed/indirect mask draw)", sizeof(hm_paths_stat.fillBy));
 	}
 	arcturus_engine_cb *cb = [self darwinCb];
 	int drawn;
@@ -12507,12 +12645,26 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 {
 	(void)resources; (void)count; (void)after; (void)before;
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+/* residency is by construction, but useResource: is also the compositor's damage signal for argument-buffer
+ * textures: refresh the shadow / record the sampled-later store here, or the draw samples the placeholder */
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)resource darwinNoteSampled];
+	(void)usage;
+}
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+	[self useResource:resource usage:usage];
+	(void)stages;
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	[self useResources:resources count:count usage:usage];
+	(void)stages;
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }

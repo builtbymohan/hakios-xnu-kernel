@@ -204,7 +204,13 @@ public:
     // (CommandQueue::likeVerdict), as before
     // kGmemInlineState: a pass in tiles with each draw's state inline in its draws' words, deduplicated, as before -- not in
     // draw-state groups (CommandBuffer::appendGrouped)
+    // kSysmemBatchQuick: a sysmem pass past a command buffer's first takes the quick batch start it was denied until now
+    // (render::Options::batchQuick, which only a GMEM pass had): no CP_WAIT_FOR_IDLE, no HLSQ_INVALIDATE_CMD, no
+    // kStaticStateA735, no draw-state disable-all, no VFD_FETCH zeroes and no border colour bases, just the three
+    // invalidates. Safe only while hwInited_ holds, i.e. while nothing reset the static state -- a sysmem pass never does
+    // (render.cpp's retirePass resets it for a tiled one alone), which is why the flag was left true in sysmem all along.
     enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
+                      kSysmemBatchQuick = 256,
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536, kGmemLoadUndefined = 262144, kGmemUncondLoadStore = 524288,
                       kGmemByDrawsAlone = 131072, kGmemInlineState = 1048576,
