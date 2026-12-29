@@ -2397,6 +2397,22 @@ static uint32_t dvfs_armed;             /* 1 while dvfs_idle_call is scheduled *
 static thread_call_t dvfs_idle_call;
 static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);
 
+#define HFI_BCM_COMMIT          (1u << 30)
+#define HFI_BCM_VALID           (1u << 29)
+#define HFI_BCM_VOTE(x, y)      (HFI_BCM_COMMIT | HFI_BCM_VALID | (((uint32_t)(x) & 0x3fffu) << 14) | ((uint32_t)(y) & 0x3fffu))
+#define HFI_BCM_ACV_APPS        (HFI_BCM_COMMIT | HFI_BCM_VALID | 8u)
+static uint32_t gpu_bw_levels = 1;
+static uint32_t gpu_bw_cur_idx;
+
+static uint32_t
+adreno_bw_for_speed(uint32_t speed_idx)
+{
+	if (gpu_bw_levels <= 1) {
+		return HFI_NO_INDEX;
+	}
+	return speed_idx < gpu_bw_levels ? speed_idx : gpu_bw_levels - 1;
+}
+
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
  * levels): the table of speeds of the 3D core with the supply level each needs -- the phone's
@@ -2447,13 +2463,29 @@ step_core_power(void)
 	printf("adreno: %u: votes: 3D core %#x %#x %#x %#x, GMU %#x %#x\n", step, perf.gpu[0].vote, perf.gpu[1].vote,
 	    perf.gpu[2].vote, perf.gpu[3].vote, perf.gmu[0].vote, perf.gmu[1].vote);
 
-	bw.levels = 1;
 	bw.ddr_commands = 3;
 	bw.ddr_wait = 7;
 	bw.ddr_address[0] = rpmh_resource("SH0", NULL, NULL);
 	bw.ddr_address[1] = rpmh_resource("MC0", NULL, NULL);
 	bw.ddr_address[2] = rpmh_resource("ACV", NULL, NULL);
-	bw.ddr_data[0][0] = bw.ddr_data[0][1] = bw.ddr_data[0][2] = 0x40000000;
+	bw.ddr_data[0][0] = bw.ddr_data[0][1] = bw.ddr_data[0][2] = HFI_BCM_COMMIT;
+	{
+		uint32_t bw_on = 1;
+		PE_parse_boot_argn("adreno_bw", &bw_on, sizeof(bw_on));
+		if (bw_on) {
+			/* Dynamic DDR BCM votes coupled to GPU OPP (220/550/850 MHz). */
+			bw.levels = 4;
+			bw.ddr_data[1][0] = bw.ddr_data[1][1] = HFI_BCM_VOTE(512, 1024);
+			bw.ddr_data[1][2] = HFI_BCM_ACV_APPS;
+			bw.ddr_data[2][0] = bw.ddr_data[2][1] = HFI_BCM_VOTE(2048, 4096);
+			bw.ddr_data[2][2] = HFI_BCM_ACV_APPS;
+			bw.ddr_data[3][0] = bw.ddr_data[3][1] = HFI_BCM_VOTE(4096, 8192);
+			bw.ddr_data[3][2] = HFI_BCM_ACV_APPS;
+		} else {
+			bw.levels = 1;
+		}
+		gpu_bw_levels = bw.levels;
+	}
 	bw.cnoc_commands = 1;
 	bw.cnoc_wait = 1;
 	bw.cnoc_address[0] = rpmh_resource("CN0", NULL, NULL);
@@ -2469,7 +2501,9 @@ step_core_power(void)
 		vote[2] = speed;
 	}
 	core_khz = speeds[vote[2]].khz;
+	vote[3] = adreno_bw_for_speed(vote[2]);
 	gpu_cur_speed_idx = vote[2];
+	gpu_bw_cur_idx = vote[3] == HFI_NO_INDEX ? 0 : vote[3];
 	gpu_boost_speed_idx = vote[2];
 	gpu_speed_count = perf.gpu_levels;
 	gpu_max_speed_idx = perf.gpu_levels > 1 ? perf.gpu_levels - 1 : 1;
@@ -2479,8 +2513,8 @@ step_core_power(void)
 			gpu_dvfs_on = dvfs_arg != 0;
 		}
 	}
-	printf("adreno: %u: the speed wanted: %u MHz (dvfs %s, idle %u ms)\n", step, core_khz / 1000,
-	    gpu_dvfs_on ? "on" : "off", gpu_idle_ms);
+	printf("adreno: %u: the speed wanted: %u MHz (dvfs %s, idle %u ms, bw levels %u, initial bw %u)\n", step, core_khz / 1000,
+	    gpu_dvfs_on ? "on" : "off", gpu_idle_ms, gpu_bw_levels, gpu_bw_cur_idx);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
@@ -3904,7 +3938,8 @@ extern int darwin_gpu_memory_report(char *out, size_t room);
 static int
 adreno_set_speed(uint32_t idx)
 {
-	uint32_t vote[4] = { 0, 1, idx, HFI_NO_INDEX };
+	uint32_t bw_idx = adreno_bw_for_speed(idx);
+	uint32_t vote[4] = { 0, 1, idx, bw_idx };
 	uint32_t verdict = 0, waiting = 0, at, number;
 	volatile struct hfi_queue *queue;
 	volatile uint32_t *data;
@@ -3951,10 +3986,11 @@ adreno_set_speed(uint32_t idx)
 		return EIO;
 	}
 	gpu_cur_speed_idx = idx;
+	gpu_bw_cur_idx = bw_idx == HFI_NO_INDEX ? 0 : bw_idx;
 	core_khz = gpu_profile->speeds[idx].khz;
 	__atomic_fetch_add(&gpu_dvfs_switches, 1, __ATOMIC_RELAXED);
 	lck_mtx_unlock(&hfi_lock);
-	printf("adreno: gpu_speed set to %u MHz (index %u)\n", core_khz / 1000, idx);
+	printf("adreno: gpu_speed set to %u MHz (index %u, bw %u)\n", core_khz / 1000, idx, gpu_bw_cur_idx);
 	return 0;
 }
 
@@ -4105,9 +4141,10 @@ sysctl_gpu_stats SYSCTL_HANDLER_ARGS
 	char buf[192];
 	uint32_t done = core_scratch.memory != NULL ? *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) : 0;
 	snprintf(buf, sizeof(buf),
-	    "submits=%llu done_fence=%u last_fence=%u recoveries=%u dvfs_switches=%llu mhz=%u max_idx=%u dvfs=%u idle_ms=%u",
+	    "submits=%llu done_fence=%u last_fence=%u recoveries=%u dvfs_switches=%llu mhz=%u bw=%u bw_levels=%u max_idx=%u dvfs=%u idle_ms=%u",
 	    __atomic_load_n(&gpu_submits, __ATOMIC_RELAXED), done, gpu_fence, gpu_recoveries,
-	    __atomic_load_n(&gpu_dvfs_switches, __ATOMIC_RELAXED), core_khz / 1000, gpu_max_speed_idx, gpu_dvfs_on, gpu_idle_ms);
+	    __atomic_load_n(&gpu_dvfs_switches, __ATOMIC_RELAXED), core_khz / 1000, gpu_bw_cur_idx, gpu_bw_levels,
+	    gpu_max_speed_idx, gpu_dvfs_on, gpu_idle_ms);
 	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
 
