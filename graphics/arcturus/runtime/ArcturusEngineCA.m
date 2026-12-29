@@ -4007,6 +4007,15 @@ hm_print_callers(const char *what)
 	return sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) == 0 ? bytes : 0;
 }
 - (uint64_t)dedicatedMemorySize { return 0; }
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	uint64_t b = [self sharedMemorySize];
+	return b > 0 ? (b / 2) : (1ULL << 30);
+}
+- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isRemovable { return NO; }
 
 /* the GPU memory this device has allocated and not given back (arcturus-engine counts every buffer it asks the kernel
  * for); Resident Evil 4 sizes what it keeps resident by it */
