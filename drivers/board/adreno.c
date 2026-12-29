@@ -4407,6 +4407,9 @@ darwin_gpu_recover(void)
 		return false;
 	}
 	gpu_recoveries++;
+	printf("GPUFAULT {\"v\":1,\"event\":\"recover\",\"n\":%u,\"rbbm_status\":\"0x%x\",\"rptr\":%u,\"wptr\":%u,\"last_fence\":%u,\"done_fence\":%u,\"mhz\":%u}\n",
+	    gpu_recoveries, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_RB_RPTR), rd(gpu.base + CP_RB_WPTR),
+	    gpu_fence, *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), core_khz / 1000);
 	step = 0;                               /* (the steps are over: no line of theirs waits for the loader any more) */
 	newest_step = ~0u;
 

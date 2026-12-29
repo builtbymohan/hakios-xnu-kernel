@@ -417,7 +417,7 @@ gpuSeedApplyLocked(void)
 
 	for (unsigned i = 0; i < gGPUSeedCount; i++) {
 		if (darwin_gpu_done(gGPUSeedPending[i].fence)) {
-			gGPUSeedPending[i].surface->shared()->seed++;
+			__atomic_fetch_add(&gGPUSeedPending[i].surface->shared()->seed, 1u, __ATOMIC_RELEASE);
 			gGPUSeedPending[i].surface->release();
 		} else {
 			gGPUSeedPending[kept++] = gGPUSeedPending[i];
@@ -453,7 +453,7 @@ gpuSeedQueueLocked(MiniIOSurface * surface, uint32_t fence)
 {
 	gpuSeedApplyLocked();
 	if (darwin_gpu_done(fence)) {
-		surface->shared()->seed++;      /* already complete: the pixels are there, move it now */
+		__atomic_fetch_add(&surface->shared()->seed, 1u, __ATOMIC_RELEASE);      /* already complete: the pixels are there, move it now */
 		return;
 	}
 	/* Coalesce per surface: a scroll submits the same widget surface every frame, and one queue entry per
@@ -470,7 +470,7 @@ gpuSeedQueueLocked(MiniIOSurface * surface, uint32_t fence)
 	if (gGPUSeedCount == GPU_SEED_PENDING) {
 		/* full of distinct surfaces: bump the oldest queued (its work is the likeliest done) to make room,
 		 * rather than this one at submit, whose pixels are certainly not there yet */
-		gGPUSeedPending[0].surface->shared()->seed++;
+		__atomic_fetch_add(&gGPUSeedPending[0].surface->shared()->seed, 1u, __ATOMIC_RELEASE);
 		gGPUSeedPending[0].surface->release();
 		gGPUSeedPending[0] = gGPUSeedPending[--gGPUSeedCount];
 	}
