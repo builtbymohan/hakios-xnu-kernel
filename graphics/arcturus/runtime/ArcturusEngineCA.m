@@ -1040,8 +1040,10 @@ HM_REFUSES_OUT_LOUD
 	id<MTLDevice> _device;
 	NSUInteger _size;
 	NSMutableArray *_commands;
+	NSMutableArray *_computeCommands;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount compute:(BOOL)isCompute;
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount render:(BOOL)hasRender compute:(BOOL)hasCompute;
 @end
 
 @implementation ArcturusIndirectCommandBuffer
@@ -1049,20 +1051,34 @@ HM_REFUSES_OUT_LOUD
 HM_REFUSES_OUT_LOUD
 - (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount compute:(BOOL)isCompute
 {
+	return [self initWithDevice:device maxCommandCount:maxCount render:!isCompute compute:isCompute];
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount render:(BOOL)hasRender compute:(BOOL)hasCompute
+{
 	self = [super init];
 	if (self == nil) return nil;
 	_device = device;
 	_size = maxCount;
-	_commands = [[NSMutableArray alloc] initWithCapacity:maxCount];
-	for (NSUInteger i = 0; i < maxCount; i++) {
-		id c = isCompute ? (id)[[ArcturusIndirectComputeCommand alloc] init]
-				 : (id)[[ArcturusIndirectRenderCommand alloc] init];
-		[_commands addObject:c];
-		[c release];
+	if (!hasRender && !hasCompute) hasRender = YES;
+	if (hasRender) {
+		_commands = [[NSMutableArray alloc] initWithCapacity:maxCount];
+		for (NSUInteger i = 0; i < maxCount; i++) {
+			id c = [[ArcturusIndirectRenderCommand alloc] init];
+			[_commands addObject:c];
+			[c release];
+		}
+	}
+	if (hasCompute) {
+		_computeCommands = [[NSMutableArray alloc] initWithCapacity:maxCount];
+		for (NSUInteger i = 0; i < maxCount; i++) {
+			id c = [[ArcturusIndirectComputeCommand alloc] init];
+			[_computeCommands addObject:c];
+			[c release];
+		}
 	}
 	return self;
 }
-- (void)dealloc { [_commands release]; [super dealloc]; }
+- (void)dealloc { [_commands release]; [_computeCommands release]; [super dealloc]; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)size { return _size; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
@@ -1073,16 +1089,18 @@ HM_REFUSES_OUT_LOUD
 {
 	const NSUInteger end = MIN(NSMaxRange(range), _size);
 	for (NSUInteger i = range.location; i < end; i++) {
-		[(ArcturusIndirectRenderCommand *)_commands[i] reset];
+		if (_commands != nil) [(ArcturusIndirectRenderCommand *)_commands[i] reset];
+		if (_computeCommands != nil) [(ArcturusIndirectComputeCommand *)_computeCommands[i] reset];
 	}
 }
 - (id)indirectRenderCommandAtIndex:(NSUInteger)commandIndex
 {
-	return commandIndex < _size ? _commands[commandIndex] : nil;
+	return (commandIndex < _size && _commands != nil) ? _commands[commandIndex] : nil;
 }
 - (id)indirectComputeCommandAtIndex:(NSUInteger)commandIndex
 {
-	return commandIndex < _size ? _commands[commandIndex] : nil;
+	if (commandIndex >= _size) return nil;
+	return _computeCommands != nil ? _computeCommands[commandIndex] : _commands[commandIndex];
 }
 @end
 
@@ -6002,8 +6020,11 @@ hm_refuse_sampler(NSString *why)
 	if (descriptor == nil || maxCount == 0) {
 		return nil;
 	}
-	const BOOL isCompute = ([descriptor commandTypes] & (MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads)) != 0;
-	return [[ArcturusIndirectCommandBuffer alloc] initWithDevice:(id<MTLDevice>)self maxCommandCount:maxCount compute:isCompute];
+	const MTLIndirectCommandType ct = [descriptor commandTypes];
+	const BOOL hasRender = (ct & (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed |
+				      MTLIndirectCommandTypeDrawPatches | MTLIndirectCommandTypeDrawIndexedPatches)) != 0;
+	const BOOL hasCompute = (ct & (MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads)) != 0;
+	return [[ArcturusIndirectCommandBuffer alloc] initWithDevice:(id<MTLDevice>)self maxCommandCount:maxCount render:hasRender compute:hasCompute];
 }
 
 @end
@@ -10041,6 +10062,32 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range
 {
 	(void)indirectCommandBuffer; (void)range;
+}
+
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+	if ([buffer isKindOfClass:[ArcturusIndirectCommandBuffer class]]) {
+		[(ArcturusIndirectCommandBuffer *)buffer resetWithRange:range];
+	}
+}
+
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
+		      sourceRange:(NSRange)sourceRange
+		      destination:(id<MTLIndirectCommandBuffer>)destination
+		 destinationIndex:(NSUInteger)destinationIndex
+{
+	if (![source isKindOfClass:[ArcturusIndirectCommandBuffer class]] ||
+	    ![destination isKindOfClass:[ArcturusIndirectCommandBuffer class]]) {
+		return;
+	}
+	ArcturusIndirectCommandBuffer *src = (ArcturusIndirectCommandBuffer *)source;
+	ArcturusIndirectCommandBuffer *dst = (ArcturusIndirectCommandBuffer *)destination;
+	for (NSUInteger i = 0; i < sourceRange.length; i++) {
+		NSUInteger si = sourceRange.location + i, di = destinationIndex + i;
+		if (si >= src->_size || di >= dst->_size) break;
+		if (src->_commands != nil && dst->_commands != nil) dst->_commands[di] = src->_commands[si];
+		if (src->_computeCommands != nil && dst->_computeCommands != nil) dst->_computeCommands[di] = src->_computeCommands[si];
+	}
 }
 
 /* the base class retains the command buffer in its initialiser and releases it only here; its -dealloc aborts on an
