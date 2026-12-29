@@ -1244,8 +1244,11 @@ pipeWriteAt(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t v
 
 static void
 pipeScaleHalf(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t stride,
-    uint32_t dstW, uint32_t dstH, uint32_t stepX, uint32_t stepY, uint32_t op)
+    uint32_t dstW, uint32_t dstH, uint32_t stepX, uint32_t stepY, uint32_t op, uint32_t leftFtch, uint32_t rightFtch)
 {
+	const uint32_t lr = ((rightFtch & 0xffu) << 24) | ((leftFtch & 0xffu) << 8);
+	const uint32_t reqW = srcW + leftFtch + rightFtch;
+
 	for (uint32_t i = 0; i < 4; i++) {
 		pipeWriteAt(regs, phys, QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
 	}
@@ -1258,9 +1261,9 @@ pipeScaleHalf(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t s
 	pipeWriteAt(regs, phys, QSEED_SRC_SIZE_UV, srcW | srcH << 16, "qseed source size uv");
 	pipeWriteAt(regs, phys, QSEED_DST_SIZE, dstW | dstH << 16, "qseed destination size");
 	for (uint32_t c = 0; c < 3; c++) {
-		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
+		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, lr, "pixel extension lr");
 		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
-		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, srcH << 16 | srcW, "pixel extension request");
+		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, srcH << 16 | reqW, "pixel extension request");
 	}
 	pipeWriteAt(regs, phys, SSPP_SRC_SIZE, srcH << 16 | srcW, "source size");
 	pipeWriteAt(regs, phys, SSPP_SRC_XY, srcX, "source xy");
@@ -1283,10 +1286,10 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 		const uint32_t leftSrcW = w / 2, rightSrcW = w - leftSrcW;
 		const uint32_t leftDstW = fPanelWidth / 2, rightDstW = fPanelWidth - leftDstW;
 
-		pipeScaleHalf(fPipeRegs, fPipePhys, 0, leftSrcW, h, stride, leftDstW, fPanelHeight, stepX, stepY, op);
-		pipeScaleHalf(fPipeRegs2, fPipePhys2, leftSrcW, rightSrcW, h, stride, rightDstW, fPanelHeight, stepX, stepY, op);
+		pipeScaleHalf(fPipeRegs, fPipePhys, 0, leftSrcW, h, stride, leftDstW, fPanelHeight, stepX, stepY, op, 0, 0);
+		pipeScaleHalf(fPipeRegs2, fPipePhys2, leftSrcW, rightSrcW, h, stride, rightDstW, fPanelHeight, stepX, stepY, op, 0, 0);
 	} else {
-		pipeScaleHalf(fPipeRegs, fPipePhys, 0, w, h, stride, fPanelWidth, fPanelHeight, stepX, stepY, op);
+		pipeScaleHalf(fPipeRegs, fPipePhys, 0, w, h, stride, fPanelWidth, fPanelHeight, stepX, stepY, op, 0, 0);
 	}
 	fPipeScaled = true;
 	fScaledW = w;

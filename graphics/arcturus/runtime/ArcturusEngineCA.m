@@ -6438,6 +6438,7 @@ HM_REFUSES_OUT_LOUD
 		[_parent darwinWriteBackShadow];
 		return;
 	}
+	@synchronized(self) {
 	if (!_shadow || _iosurface == NULL || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
 		return;
 	}
@@ -6473,6 +6474,7 @@ HM_REFUSES_OUT_LOUD
 	_shadowBase = now;
 	_shadowSeed = IOSurfaceGetSeed(_iosurface);
 	hm_fps_shadow(NO, hm_now() - began);
+	}
 }
 
 - (void)darwinShadow:(IOSurfaceRef)surface
@@ -6560,6 +6562,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		[_parent darwinRefreshShadow];   /* the rows a view reads are its parent's, copy included */
 		return;
 	}
+	@synchronized(self) {
 	uint32_t seed;
 
 	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
@@ -6601,6 +6604,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	hm_fps_shadow(YES, hm_now() - began);
 	if (IOSurfaceGetSeed(_iosurface) == seed) {
 		return;
+	}
 	}
 	}
 }
@@ -12527,7 +12531,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			if (v && !ldOn) ldCount = 0;
 			ldOn = v;
 		}
-		if (ldOn && ldCount < 300 && strcmp(getprogname(), "backboardd") == 0) {
+		if (ldOn && ldCount < 300 && (strcmp(getprogname(), "backboardd") == 0 || strcmp(getprogname(), "WidgetRenderer_Default") == 0)) {
 			ldCount++;
 			unsigned moreMask = 0;
 			for (unsigned mi = 0; mi < 7; mi++) if (_pass.more[mi].texture) moreMask |= (1u << (mi + 1));
