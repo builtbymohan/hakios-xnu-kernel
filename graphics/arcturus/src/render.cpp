@@ -1244,6 +1244,9 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
         event(stream, CACHE_INVALIDATE);
+        // quick must not skip HLSQ: reused surfaces/textures (widgets) read stale state otherwise
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+        stream.waitForIdle();
     }
     // 2. RB_CCU_CNTL for sysmem after a WFI ("isn't pipelined", tu_cmd_buffer.cc:373-377; fd6_emit.cc:828 "early a6xx
     // needed this"): 0x10000000 in both witnesses (rbCcuCntlSysmem); bit 2, CONCURRENT_RESOLVE, is what darwin's kernel
@@ -2203,7 +2206,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
         reg(stream, REG_A6XX_GRAS_SC_CNTL,
-            isA7xx()        ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
+            isA7xx()        ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) |
+                                  A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(ordered ? FLUSH_PER_OVERLAP : FLUSH_PER_OVERLAP_AND_OVERWRITE)
             : ordered       ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP)
             : orderedSysmem ? A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP_AND_OVERWRITE)
                             : grasScCntlSysmem());
@@ -3910,6 +3914,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    if (joins && open_ != nullptr) {
+        /* A joined encoder that Loads an attachment the open pass would not store (DontCare/memoryless) is
+           reading what the pass drew: force the store at close, or the next pass Loads undefined (white). */
+        if (pass.load == LoadAction::kLoad && open_->pass.store == StoreAction::kDontCare) open_->goesOn = true;
+        for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+            if (pass.more[i].texture != nullptr && pass.more[i].load == LoadAction::kLoad &&
+                open_->pass.more[i].store == StoreAction::kDontCare) open_->goesOn = true;
+        }
+    }
     if (joins && dirtyHit) {
         gmemWhy_ = "flushing deferred CCU writes for sampled or loaded target";
         closePass(true);
@@ -4040,7 +4053,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (!piece(render::kTableBytes, &passTable, &why, false)) {
             return fail(std::string("no memory for the pass's table: ") + why);
         }
-        if (!dirtyCcu_.empty() && (dirtyHit || gmem)) {
+        /* Deferred CCU writes must land before passStart invalidates the colour CCU, whatever this pass samples:
+           dirtyHit only sees the first draw's bindings, so a backdrop/blur reading through a view, an argument
+           buffer or a later draw missed it and the invalidate discarded the previous pass (white widgets). */
+        if (!dirtyCcu_.empty() || needEndCcuFlush_) {
             render::flushCcu(stream_, passTable.gpuAddress(), false);
             dirtyCcu_.clear();
             needEndCcuFlush_ = false;
@@ -4057,7 +4073,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearStencilBit;
         }
         render::Options passOpts = options;
-        if (hwInited_ && options.gmem) passOpts.batchQuick = true;
+        if (hwInited_ && (options.gmem || (gmemOff_ & kSysmemBatchQuick) != 0)) passOpts.batchQuick = true;
         if (ccuSysmem_ && options.gmem) passOpts.ccuCntl = false;
         seedQuick = passOpts.batchQuick;
         seedNoCcu = !passOpts.ccuCntl;

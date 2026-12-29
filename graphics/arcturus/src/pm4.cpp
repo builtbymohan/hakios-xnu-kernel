@@ -159,6 +159,10 @@ void Stream::registers(uint32_t reg, const uint32_t* values, uint32_t count) {
                 if (origReg == 0x8801) { // RB_RENDER_CNTL: drop CCUSINGLECACHELINESIZE (bits 3..5)
                     val &= ~0x38u;
                     patched = true;
+                } else if (origReg == 0xbb08 && val == 0x000fffffu) { // HLSQ_INVALIDATE_CMD -> A7XX_SP_UPDATE_CNTL (0xab1f)
+                    // A7XX uses 8-bit CS_BINDLESS [16:9] and GFX_BINDLESS [24:17] (a6xx.xml.h:15234).
+                    val = 0x01fffeffu;
+                    patched = true;
                 } else if (origReg == 0x8872 && (val & 0x7u) != 0) { // A7XX_RB_DEPTH_BUFFER_INFO: TILE6_3 (bits 5..6)
                     val = (val & ~0x60u) | (3u << 5);
                     patched = true;

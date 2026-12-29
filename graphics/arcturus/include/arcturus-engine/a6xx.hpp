@@ -1811,6 +1811,13 @@ inline constexpr RegWrite kStaticStateA735[] = {
     {0x000088f5, 0x00000000},
     {0x00008c34, 0x00000000},
     {0x00008008, 0x00000000},
+    // Verified from Mesa a6xx.xml.h (13432, 14318) & UniXNU/NativeMetal ensure_a740_3d_static_init:
+    {0x0000ae0f, 0x0000003f},                                // SP_PERFCTR_SHADER_MASK
+    {0x0000b608, 0x00000000},                                // A7XX_TPL1_BICUBIC_WEIGHTS_TABLE[0]
+    {0x0000b609, 0x3fe05ff4},                                // A7XX_TPL1_BICUBIC_WEIGHTS_TABLE[1]
+    {0x0000b60a, 0x3fa0ebee},                                // A7XX_TPL1_BICUBIC_WEIGHTS_TABLE[2]
+    {0x0000b60b, 0x3f5193ed},                                // A7XX_TPL1_BICUBIC_WEIGHTS_TABLE[3]
+    {0x0000b60c, 0x3f0243f0},                                // A7XX_TPL1_BICUBIC_WEIGHTS_TABLE[4]
 };
 inline constexpr RegWrite kStaticStateTail[] = {
     {REG_A6XX_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0},
