@@ -2373,7 +2373,13 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
 static uint32_t gpu_cur_speed_idx;      /* active index in gpu_profile->speeds[] */
+static uint32_t gpu_boost_speed_idx;    /* target index on submit (boot adreno_speed) */
 static uint32_t gpu_speed_count;        /* number of entries in gpu_profile->speeds[] */
+static uint32_t gpu_dvfs_on = 1;        /* automatic idle downclock to index 1 (220 MHz) */
+static uint32_t gpu_idle_ms = 150;      /* idle ms before dropping to lowest speed */
+static uint64_t gpu_last_submit_at;     /* mach_absolute_time() of last submission */
+static uint32_t dvfs_armed;             /* 1 while dvfs_idle_call is scheduled */
+static thread_call_t dvfs_idle_call;
 static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);
 
 /*
@@ -2449,8 +2455,16 @@ step_core_power(void)
 	}
 	core_khz = speeds[vote[2]].khz;
 	gpu_cur_speed_idx = vote[2];
+	gpu_boost_speed_idx = vote[2];
 	gpu_speed_count = perf.gpu_levels;
-	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
+	{
+		uint32_t dvfs_arg = 1;
+		if (PE_parse_boot_argn("adreno_dvfs", &dvfs_arg, sizeof(dvfs_arg))) {
+			gpu_dvfs_on = dvfs_arg != 0;
+		}
+	}
+	printf("adreno: %u: the speed wanted: %u MHz (dvfs %s, idle %u ms)\n", step, core_khz / 1000,
+	    gpu_dvfs_on ? "on" : "off", gpu_idle_ms);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
@@ -3577,6 +3591,10 @@ darwin_gpu_stop(void)
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
+		if (dvfs_idle_call != NULL) {
+			thread_call_cancel(dvfs_idle_call);
+			__atomic_store_n(&dvfs_armed, 0, __ATOMIC_RELAXED);
+		}
 		gpu_kept = false;                       /* (nothing more is taken) */
 		quiet = false;
 		/*
@@ -3923,6 +3941,64 @@ adreno_set_speed(uint32_t idx)
 	return 0;
 }
 
+static void
+adreno_dvfs_schedule_ms(uint64_t ms)
+{
+	uint64_t delta = 0;
+
+	if (dvfs_idle_call == NULL || !gpu_kept) {
+		return;
+	}
+	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &delta);
+	thread_call_enter_delayed(dvfs_idle_call, mach_absolute_time() + delta);
+}
+
+static void
+adreno_dvfs_idle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	const uint64_t last = __atomic_load_n(&gpu_last_submit_at, __ATOMIC_RELAXED);
+	const uint64_t now = mach_absolute_time();
+	uint64_t idle_ns = (uint64_t)(gpu_idle_ms < 20 ? 20 : (gpu_idle_ms > 5000 ? 5000 : gpu_idle_ms)) * NSEC_PER_MSEC;
+	uint64_t elapsed_ns = 0;
+
+	if (!gpu_kept || !gpu_dvfs_on || gpu_speed_count < 2) {
+		__atomic_store_n(&dvfs_armed, 0, __ATOMIC_RELAXED);
+		return;
+	}
+	if (now > last) {
+		absolutetime_to_nanoseconds(now - last, &elapsed_ns);
+	}
+	if (elapsed_ns >= idle_ns) {
+		__atomic_store_n(&dvfs_armed, 0, __ATOMIC_RELAXED);
+		if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) > 1) {
+			(void)adreno_set_speed(1);
+		}
+		return;
+	}
+	uint64_t rem_ms = (idle_ns - elapsed_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+	if (rem_ms < 10) rem_ms = 10;
+	adreno_dvfs_schedule_ms(rem_ms);
+}
+
+static void
+adreno_dvfs_touch(void)
+{
+	__atomic_store_n(&gpu_last_submit_at, mach_absolute_time(), __ATOMIC_RELAXED);
+	if (!gpu_dvfs_on || gpu_speed_count < 2) {
+		return;
+	}
+	if (dvfs_idle_call == NULL) {
+		dvfs_idle_call = thread_call_allocate_with_options(adreno_dvfs_idle_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+	if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) != gpu_boost_speed_idx) {
+		(void)adreno_set_speed(gpu_boost_speed_idx);
+	}
+	if (__atomic_exchange_n(&dvfs_armed, 1, __ATOMIC_RELAXED) == 0) {
+		uint64_t ms = gpu_idle_ms < 20 ? 20 : (gpu_idle_ms > 5000 ? 5000 : gpu_idle_ms);
+		adreno_dvfs_schedule_ms(ms);
+	}
+}
+
 static int
 sysctl_gpu_speed SYSCTL_HANDLER_ARGS
 {
@@ -3932,7 +4008,11 @@ sysctl_gpu_speed SYSCTL_HANDLER_ARGS
 	if (error || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	return adreno_set_speed(val);
+	error = adreno_set_speed(val);
+	if (error == 0) {
+		gpu_boost_speed_idx = val;
+	}
+	return error;
 }
 
 static int
@@ -3947,6 +4027,10 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
     sysctl_gpu_speed, "IU", "active GPU performance level index (1..gpu_levels-1) via GMU HFI vote");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gpu_mhz, "IU", "current GPU core clock voted to GMU (MHz)");
+SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_dvfs_on, 0,
+    "automatic GPU idle downclock to lowest speed and boost on submit (0: off, 1: on)");
+SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_idle_ms, 0,
+    "milliseconds idle before GPU downclocks to lowest speed (20..5000)");
 
 static int
 sysctl_gpu_memory SYSCTL_HANDLER_ARGS
@@ -4117,6 +4201,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		if (gpu_call_log) printf("GPUCALL {\"v\":1,\"ok\":false,\"cmd\":\"submit\",\"reason\":\"%s\",\"ibs\":%u}\n", gpu_kept ? "gx_lost" : "gpu_not_kept", count);
 		return 0;
 	}
+	adreno_dvfs_touch();
 
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
