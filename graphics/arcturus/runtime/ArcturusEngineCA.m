@@ -596,6 +596,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _callerLength;
 	id _heap;
 	NSUInteger _heapOffset;
+	BOOL _aliasable;
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
@@ -632,6 +633,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _backingOffset;
 	id _heap;                           /* retained MTLHeap when allocated from an ArcturusHeap */
 	NSUInteger _heapOffset;
+	BOOL _aliasable;
 	int _responsibleProcess;
 	BOOL _shadow;                       /* the rows are a copy of _iosurface's, refreshed when its seed moves (see below) */
 	uint32_t _shadowSeed;
@@ -6089,10 +6091,11 @@ HM_REFUSES_OUT_LOUD
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _heap; }
 - (NSUInteger)heapOffset                    { return _heapOffset; }
-- (BOOL)isAliasable                         { return NO; }
-/* a buffer is its own kernel allocation, as a texture is: there is nothing to alias within (a placement heap's included) */
+- (BOOL)isAliasable                         { return _aliasable; }
+/* a buffer is its own kernel allocation, as a texture is: record the flag so -isAliasable reflects the call */
 - (void)makeAliasable
 {
+	_aliasable = YES;
 	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
 }
 
@@ -6288,7 +6291,7 @@ HM_REFUSES_OUT_LOUD
 	_heap = [heap retain];
 	_heapOffset = offset;
 }
-- (BOOL)isAliasable                         { return NO; }
+- (BOOL)isAliasable                         { return _aliasable; }
 
 /* the layout's own bytes, every level and slice of it (the core's plan, which -heapTextureSizeAndAlignWithDescriptor:
  * answers with too, so that a heap counts a texture as it sized it); a view's are its parent's memory */
@@ -6297,9 +6300,10 @@ HM_REFUSES_OUT_LOUD
 	return (NSUInteger)arcturus_engine_texture_allocated_bytes(_texture);
 }
 
-/* a texture is its own kernel allocation, as a buffer is; there is no heap to alias within */
+/* a texture is its own kernel allocation, as a buffer is: record the flag so -isAliasable reflects the call */
 - (void)makeAliasable
 {
+	_aliasable = YES;
 	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
 }
 
@@ -6800,7 +6804,12 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 - (BOOL)isCompressed                      { return _texture != NULL && arcturus_engine_texture_origin(_texture) == 3; }
 - (NSInteger)compressionFeedback          { return 0; }
 - (BOOL)isDrawable                        { return NO; }   /* no CAMetalLayer hands these out */
-- (unsigned)swizzleKey                    { return 0; }    /* the identity swizzle's key */
+- (unsigned)swizzleKey
+{
+	if (!_swizzled) return 0;
+	return ((unsigned)_swizzle.red & 0xfu) | (((unsigned)_swizzle.green & 0xfu) << 4) |
+	       (((unsigned)_swizzle.blue & 0xfu) << 8) | (((unsigned)_swizzle.alpha & 0xfu) << 12);
+}
 - (NSUInteger)numFaces                    { const MTLTextureType t = [self textureType]; return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1; }
 - (NSUInteger)rotation                    { return 0; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
