@@ -8268,8 +8268,8 @@ hm_binning_on(void)
 }
 
 /*
- * Early-Z Low-Resolution Z (LRZ) for cleared depth passes -- off by default until verified live on device
- * (metal_lrz=1 turns it on, and /private/var/tmp/darwin-lrz overrides it at runtime every 128 CBs). */
+ * Early-Z Low-Resolution Z (LRZ) for cleared depth passes -- on by default after live verification of both LESS and
+ * GREATER modes on Adreno 735 (metal_lrz=0 turns it off, /private/var/tmp/darwin-lrz overrides every 128 CBs). */
 static BOOL
 hm_lrz_on(void)
 {
@@ -8280,7 +8280,7 @@ hm_lrz_on(void)
 	if (base < 0) {
 		char val[64] = "";
 
-		base = 0;
+		base = 1;
 		if (hm_boot_arg_value("metal_lrz=", val, sizeof(val))) {
 			base = atoi(val) != 0;
 		}

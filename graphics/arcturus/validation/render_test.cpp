@@ -1076,7 +1076,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         const auto lrzLayout = depth->lrzLayout();
         CHECK(lrzLayout.size != 0);
         constexpr uint64_t kLrzAddr = 0x123456000ull;
-        const uint32_t expectedPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch) |
+        const uint32_t expectedPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch / 2u) |
                                        A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrzLayout.arrayPitch);
 
         auto encodeLrz = [&](uint32_t cmp, bool write, bool hasKill, uint32_t depthRegid) {

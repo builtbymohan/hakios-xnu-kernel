@@ -1893,7 +1893,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg(sLrz, REG_A7XX_RB_LRZ_CNTL2, 0);
             reg(sLrz, 0x00008113u, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));   // A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO
         }
-        const uint32_t lrzPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch) |
+        const uint32_t lrzPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch / 2u) |
                                   A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrzLayout.arrayPitch);
         regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE,
              {uint32_t(pass.lrzGpuAddress), uint32_t(pass.lrzGpuAddress >> 32), lrzPitch, 0u, 0u});
