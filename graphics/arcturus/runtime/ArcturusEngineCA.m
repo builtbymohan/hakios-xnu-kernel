@@ -6852,7 +6852,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	       (((unsigned)_swizzle.blue & 0xfu) << 8) | (((unsigned)_swizzle.alpha & 0xfu) << 12);
 }
 - (NSUInteger)numFaces                    { const MTLTextureType t = [self textureType]; return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1; }
-- (NSUInteger)rotation                    { return 0; }
+- (NSUInteger)rotation                    { return _turn; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
 - (uint64_t)gpuHandle                     { return _uniqueIdentifier; }
 - (uint64_t)gpuAddress                    { return arcturus_engine_texture_gpu_address(_texture); }   /* real: the Bo's */
