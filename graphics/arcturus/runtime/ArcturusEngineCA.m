@@ -4016,6 +4016,17 @@ hm_print_callers(const char *what)
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracingFromRender { return NO; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
+- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount
+{
+	(void)textureType; (void)pixelFormat; (void)sampleCount;
+	return MTLSizeMake(0, 0, 0);
+}
 
 /* the GPU memory this device has allocated and not given back (arcturus-engine counts every buffer it asks the kernel
  * for); Resident Evil 4 sizes what it keeps resident by it */
