@@ -10016,6 +10016,33 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 /* indirect command buffers: every one of those selectors is declared by <MTLBlitCommandEncoder>, so each is refused
  * through -forwardInvocation: with its name and its caller */
 
+/* optimize hints: on this UMA port the GPU and processor share the same pages, so no layout conversion is needed;
+ * accepting these avoids unrecognized-selector aborts from Metal/UIKit callers. */
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture
+{
+	(void)texture;
+}
+
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+	(void)texture; (void)slice; (void)level;
+}
+
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range
+{
+	(void)indirectCommandBuffer; (void)range;
+}
+
 /* the base class retains the command buffer in its initialiser and releases it only here; its -dealloc aborts on an
  * encoder released without this */
 - (void)endEncoding
