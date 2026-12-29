@@ -137,7 +137,7 @@ static inline void append(std::vector<uint32_t>& words, uint32_t header, const u
 void Stream::registers(uint32_t reg, const uint32_t* values, uint32_t count) {
     // more than a header can count goes as several packets, each starting where the one before stopped
     ready();
-    if (__builtin_expect(a6xx::isA7xx(), 0)) {
+    if (a6xx::isA7xx()) {
         uint32_t i = 0;
         while (i < count) {
             uint32_t mapped = mapRegA7xx(reg + i);
@@ -232,7 +232,7 @@ void Stream::indirect(uint64_t a, uint32_t words) {
 void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
     assert(count <= kMaxType7Count);
     ready();
-    if (__builtin_expect(a6xx::isA7xx(), 0)) {
+    if (a6xx::isA7xx()) {
         if (opcode == 0x46 && count >= 1) {
             // CP_EVENT_WRITE -> CP_EVENT_WRITE7 (same opcode 0x46)
             // On A7XX, the *_TS flushes are gone and the 4-word form only writes when WRITE_ENABLED (bit 27) is set.
