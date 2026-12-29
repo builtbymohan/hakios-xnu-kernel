@@ -1428,8 +1428,11 @@ space_faulted(const struct gpu_space *space)
 	}
 	uint64_t far = (uint64_t)rd(smmu.base + context + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + context + SMMU_CB_FAR);
 	gpu_last_far = far;
+	uint32_t syn = rd(smmu.base + context + SMMU_CB_FSYNR0);
 	printf("adreno: %u: THE SMMU REFUSED %s: status %#x, address %#llx, syndrome %#x\n", step, space->name, status,
-	    far, rd(smmu.base + context + SMMU_CB_FSYNR0));
+	    far, syn);
+	printf("GPUFAULT {\"v\":1,\"event\":\"smmu\",\"space\":\"%s\",\"status\":\"0x%x\",\"addr\":\"0x%llx\",\"syn\":\"0x%x\"}\n",
+	    space->name, status, far, syn);
 	return true;
 }
 
@@ -2374,6 +2377,7 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
 static uint32_t gpu_cur_speed_idx;      /* active index in gpu_profile->speeds[] */
 static uint32_t gpu_boost_speed_idx;    /* target index on submit (boot adreno_speed) */
+static uint32_t gpu_max_speed_idx;      /* Low Power Mode cap (1..gpu_levels-1) */
 static uint32_t gpu_speed_count;        /* number of entries in gpu_profile->speeds[] */
 static uint32_t gpu_dvfs_on = 1;        /* automatic idle downclock to index 1 (220 MHz) */
 static uint32_t gpu_idle_ms = 150;      /* idle ms before dropping to lowest speed */
@@ -2457,6 +2461,7 @@ step_core_power(void)
 	gpu_cur_speed_idx = vote[2];
 	gpu_boost_speed_idx = vote[2];
 	gpu_speed_count = perf.gpu_levels;
+	gpu_max_speed_idx = perf.gpu_levels > 1 ? perf.gpu_levels - 1 : 1;
 	{
 		uint32_t dvfs_arg = 1;
 		if (PE_parse_boot_argn("adreno_dvfs", &dvfs_arg, sizeof(dvfs_arg))) {
@@ -3990,8 +3995,12 @@ adreno_dvfs_touch(void)
 	if (dvfs_idle_call == NULL) {
 		dvfs_idle_call = thread_call_allocate_with_options(adreno_dvfs_idle_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
 	}
-	if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) != gpu_boost_speed_idx) {
-		(void)adreno_set_speed(gpu_boost_speed_idx);
+	uint32_t target = gpu_boost_speed_idx;
+	if (gpu_max_speed_idx >= 1 && target > gpu_max_speed_idx) {
+		target = gpu_max_speed_idx;
+	}
+	if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) != target) {
+		(void)adreno_set_speed(target);
 	}
 	if (__atomic_exchange_n(&dvfs_armed, 1, __ATOMIC_RELAXED) == 0) {
 		uint64_t ms = gpu_idle_ms < 20 ? 20 : (gpu_idle_ms > 5000 ? 5000 : gpu_idle_ms);
@@ -4023,8 +4032,28 @@ sysctl_gpu_mhz SYSCTL_HANDLER_ARGS
 	return sysctl_handle_int(oidp, &mhz, 0, req);
 }
 
+static int
+sysctl_gpu_max_speed SYSCTL_HANDLER_ARGS
+{
+	uint32_t val = gpu_max_speed_idx;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (gpu_speed_count < 2 || val < 1 || val >= gpu_speed_count) {
+		return EINVAL;
+	}
+	gpu_max_speed_idx = val;
+	if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) > val) {
+		return adreno_set_speed(val);
+	}
+	return 0;
+}
+
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gpu_speed, "IU", "active GPU performance level index (1..gpu_levels-1) via GMU HFI vote");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_max_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_gpu_max_speed, "IU", "Low Power Mode max GPU performance level cap (1..gpu_levels-1)");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gpu_mhz, "IU", "current GPU core clock voted to GMU (MHz)");
 SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_dvfs_on, 0,
