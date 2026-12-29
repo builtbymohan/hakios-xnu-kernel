@@ -2159,6 +2159,9 @@ programmed:
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
 #define HFI_START               10
+#define HFI_FEATURE_CTRL        11
+#define HFI_FEATURE_IFPC        9
+#define HFI_IFPC_HYST_DEFAULT   0x1680u         /* 5760 ticks @ 19.2 MHz = 300 us (from chenfeng msm_kgsl.ko: 0x51fc4) */
 #define HFI_CORE_FW_START       14
 #define HFI_GX_BW_PERF_VOTE     30
 #define HFI_PREPARE_SLUMBER     33
@@ -2548,6 +2551,18 @@ step_core_power(void)
 	}
 	printf("adreno: %u: measured: the 3D core's clock runs at %u Hz (%u MHz was asked for), the GMU's in it at %u Hz\n", step,
 	    measure_quietly(GPUCC_DEBUG_GX_GFX3D), core_khz / 1000, measure_quietly(GPUCC_DEBUG_GX_GMU));
+	if (gen7_gpu()) {
+		uint32_t ifpc_on = 1;
+		PE_parse_boot_argn("adreno_ifpc", &ifpc_on, sizeof(ifpc_on));
+		if (ifpc_on) {
+			/* Exact packet from chenfeng msm_kgsl.ko gen7_hfi_send_ifpc_feature_ctrl (0x7e944). */
+			uint32_t ifpc[4] = { 0, HFI_FEATURE_IFPC, 1, HFI_IFPC_HYST_DEFAULT };
+			if (hfi_send("enable IFPC", HFI_FEATURE_CTRL, ifpc, 4)) {
+				printf("adreno: %u: Gen7 IFPC enabled (feature %u, hyst %#x ticks)\n",
+				    step, HFI_FEATURE_IFPC, HFI_IFPC_HYST_DEFAULT);
+			}
+		}
+	}
 
 	announce("read registers of the 3D core itself: the first time it has power");
 	get(&gpu, "rbbm_status", RBBM_STATUS);
