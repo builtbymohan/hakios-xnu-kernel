@@ -597,6 +597,8 @@ public:
 	size_t          fFlipBytes;
 	unsigned        fFlipCount, fFront, fPending;
 	volatile uint32_t * fPipeRegs;
+	volatile uint32_t * fPipeRegs2;         /* split-LM companion pipe (scanout_pipe + 0x2000) when both fetch v_physaddr */
+	uint32_t fPipePhys2;
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
@@ -1090,6 +1092,8 @@ IOMobileFramebuffer::flipStart(void)
 		return;
 	}
 	fPipeRegs = (volatile uint32_t *) mapPhysical(board->display.scanout_pipe, 0x1000, kIOMapInhibitCache);
+	fPipeRegs2 = NULL;
+	fPipePhys2 = 0;
 	fCtlRegs = (volatile uint32_t *) mapPhysical(board->display.ctl0, 0x1000, kIOMapInhibitCache);
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
@@ -1110,6 +1114,19 @@ IOMobileFramebuffer::flipStart(void)
 			    board->display.scanout_pipe, fetched, (unsigned long long) vinfo.v_physaddr);
 			return;
 		}
+		/* Split-LM panels (e.g. chenfeng 1236x2750): check if the companion pipe (+0x2000) fetches the same framebuffer. */
+		volatile uint32_t * pipe2 = (volatile uint32_t *) mapPhysical(fPipePhys + 0x2000, 0x1000, kIOMapInhibitCache);
+		if (pipe2 != NULL) {
+			darwin_mmio_watch("the companion scanout pipe's SRC0_ADDR", fPipePhys + 0x2000 + SSPP_SRC0_ADDR);
+			const uint32_t fetched2 = pipe2[SSPP_SRC0_ADDR / 4];
+			darwin_mmio_watch(NULL, 0);
+			if (fetched2 == (uint32_t) vinfo.v_physaddr) {
+				fPipeRegs2 = pipe2;
+				fPipePhys2 = fPipePhys + 0x2000;
+				IOLog("MiniIOMobileFramebuffer: flipping: split-LM companion pipe at %#x also fetches %#x\n",
+				    fPipePhys2, fetched2);
+			}
+		}
 	}
 	fIntfRegs = board->display.intf != 0 ? (volatile uint32_t *) mapPhysical(board->display.intf, 0x1000, kIOMapInhibitCache) : NULL;
 	fFlipPhys[0] = vinfo.v_physaddr;
@@ -1121,7 +1138,7 @@ IOMobileFramebuffer::flipStart(void)
 	 * frame drawn here goes into the firmware's buffer: while one of the window server's is on the panel, at once, or else
 	 * behind the panel's readout, as before flipping.
 	 */
-	unsigned scanSlots = gScanout ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+	unsigned scanSlots = (gScanout && fPipeRegs2 == NULL) ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError,
 	 * 205354-run.log -- the hypervisor maps the framebuffer alone. The other buffers are this kernel's memory, in one piece
@@ -1366,8 +1383,11 @@ IOMobileFramebuffer::flipSettle(void)
 			    "again\n", fFlipChecks, fFrontSurface != NULL ? "the window server's surface" : "a buffer of this driver's");
 			pipeUnscaled();
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
+			if (fPipeRegs2 != NULL) {
+				fPipeRegs2[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
+			}
 			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			fCtlRegs[CTL_FLUSH / 4] = ((1u << fFlipBit) | (fPipeRegs2 != NULL ? (1u << (fFlipBit + 1)) : 0u)) | CTL_FLUSH_INTF;
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1394,16 +1414,23 @@ IOMobileFramebuffer::flipBack(void)
 /* the new address into the pipe and its flush: the pipe's bit and the interface's (a video interface takes the flush at
  * its frame start: dpu_encoder_phys_vid flushes its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
 static inline void
-flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t ctlPhys, uint64_t address, uint32_t bit,
-    uint32_t intf)
+flushAddress(volatile uint32_t * pipe, volatile uint32_t * pipe2, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t pipePhys2,
+    uint32_t ctlPhys, uint64_t address, uint32_t bit, uint32_t intf)
 {
+	uint32_t flushMask = 1u << bit;
+
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the pipe is told to fetch it) */
 	darwin_mmio_watch("the scanout pipe's SRC0_ADDR", pipePhys + SSPP_SRC0_ADDR);
 	pipe[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
+	if (pipe2 != NULL) {
+		darwin_mmio_watch("the companion scanout pipe's SRC0_ADDR", pipePhys2 + SSPP_SRC0_ADDR);
+		pipe2[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
+		flushMask |= 1u << (bit + 1);
+	}
 	darwin_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
 	darwin_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = flushMask | CTL_FLUSH_INTF;
 	__builtin_arm_dsb(0xf);
 	darwin_mmio_watch(NULL, 0);
 }
@@ -1413,7 +1440,7 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fPipeRegs2, fCtlRegs, fPipePhys, fPipePhys2, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1438,7 +1465,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fPipeRegs2, fCtlRegs, fPipePhys, fPipePhys2, fCtlPhys, address, fFlipBit, fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}

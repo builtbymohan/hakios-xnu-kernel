@@ -4669,7 +4669,7 @@ darwin_adreno_minute(void)
  * count although the register that enables them reads 0; the line counter goes from 0 to 2431,
  * 429 lines in 1.47 ms. (The first clock is found off again by the next kernel.)
  */
-static struct block dispcc = { "dispcc", 0, 0x4000 };                   /* soc: clocks { } dispcc */
+static struct block dispcc = { "dispcc", 0, 0x10000 };                  /* soc: clocks { } dispcc (cliffs gdscr 0x9000, ahb 0x80a4) */
 static struct block disp_intf;                                          /* the interface the panel hangs on */
 #define GCC_DISP_AHB_CBCR       (darwin_board()->clocks.gcc_disp_ahb_cbcr)      /* gcc_disp_ahb_clk */
 /*
@@ -4924,10 +4924,12 @@ darwin_display_scan_start(void)
 		wr(gcc.base + GCC_DISP_AHB_CBCR, clock | CBCR_ENABLE);
 		sleep_ms(10);
 		if (!(rd(gcc.base + GCC_DISP_AHB_CBCR) & CBCR_ENABLE)) {
+			printf("display-scan: gcc_disp_ahb_cbcr (%#x) stayed %#x\n", GCC_DISP_AHB_CBCR, rd(gcc.base + GCC_DISP_AHB_CBCR));
 			return false;
 		}
 	}
 	if (!(rd(dispcc.base + DISPCC_MDSS_CORE_GDSCR) & GDSC_POWER_ON)) {
+		printf("display-scan: mdss_core_gdscr (%#x) not powered (%#x)\n", DISPCC_MDSS_CORE_GDSCR, rd(dispcc.base + DISPCC_MDSS_CORE_GDSCR));
 		return false;
 	}
 	clock = rd(dispcc.base + DISPCC_MDSS_AHB_CBCR);
@@ -4935,6 +4937,7 @@ darwin_display_scan_start(void)
 		wr(dispcc.base + DISPCC_MDSS_AHB_CBCR, clock | CBCR_ENABLE);
 		sleep_ms(10);
 		if (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF) {
+			printf("display-scan: mdss_ahb_cbcr (%#x) stayed off (%#x)\n", DISPCC_MDSS_AHB_CBCR, rd(dispcc.base + DISPCC_MDSS_AHB_CBCR));
 			return false;
 		}
 	}
