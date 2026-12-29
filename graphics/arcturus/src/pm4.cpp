@@ -267,7 +267,7 @@ void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
             else if (ev == 4u) ev = 49u;  // CACHE_FLUSH_TS -> A7XX_CACHE_CLEAN
             else if (ev == 28u) ev = 32u; // PC_CCU_FLUSH_DEPTH_TS -> A7XX_CCU_CLEAN_DEPTH
             else if (ev == 29u) ev = 33u; // PC_CCU_FLUSH_COLOR_TS -> A7XX_CCU_CLEAN_COLOR
-            w[0] = ev;
+            w[0] = (words[0] & ~0xffu) | ev;
             append(words_, type7(opcode, count), w, count);
             return;
         }

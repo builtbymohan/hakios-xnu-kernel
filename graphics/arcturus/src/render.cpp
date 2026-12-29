@@ -2306,8 +2306,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             stream.packet(pm4::kMemWrite, w, 4);
         }
         reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
-        reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, snapshots);
-        event(stream, ZPASS_DONE);
+        if (a6xx::isA7xx()) {
+            // Adreno 735+ ignores RB_SAMPLE_COUNT_ADDR; address goes in 3-word CP_EVENT_WRITE7 (WRITE_SAMPLE_COUNT = 1<<12).
+            uint32_t ew[3] = {uint32_t(ZPASS_DONE) | 0x1000u, uint32_t(snapshots), uint32_t(snapshots >> 32)};
+            stream.packet(CP_EVENT_WRITE, ew, 3);
+        } else {
+            reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, snapshots);
+            event(stream, ZPASS_DONE);
+        }
     }
     if (indirect) {
         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
@@ -2345,8 +2351,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.packet(pm4::kMemWrite, ones, 4);
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
         reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
-        reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, end);
-        event(stream, ZPASS_DONE);
+        if (a6xx::isA7xx()) {
+            uint32_t ew[3] = {uint32_t(ZPASS_DONE) | 0x1000u, uint32_t(end), uint32_t(end >> 32)};
+            stream.packet(CP_EVENT_WRITE, ew, 3);
+        } else {
+            reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, end);
+            event(stream, ZPASS_DONE);
+        }
         waitForWordNot(stream, end, ~0u);
         uint32_t w[9] = {CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C, uint32_t(result), uint32_t(result >> 32), uint32_t(result), uint32_t(result >> 32),
                          uint32_t(end), uint32_t(end >> 32), uint32_t(snapshots), uint32_t(snapshots >> 32)};
