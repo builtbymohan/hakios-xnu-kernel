@@ -1885,6 +1885,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.lrzOff) {
         reg(sLrz, REG_A6XX_GRAS_LRZ_CNTL, 0);
         reg(sLrz, REG_A6XX_RB_LRZ_CNTL, 0);
+        if (a6xx::isA7xx()) {
+            reg(sLrz, REG_A7XX_GRAS_LRZ_CNTL2, 0);
+            reg(sLrz, REG_A7XX_RB_LRZ_CNTL2, 0);
+        }
         regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
     }
     // 9. program config (tu6_emit_program_config, tu_pipeline.cc:1272-1300; fd6 setup_config_stateobj, fd6_program.cc:
