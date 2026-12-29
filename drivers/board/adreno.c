@@ -2372,6 +2372,9 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static uint32_t gpu_cur_speed_idx;      /* active index in gpu_profile->speeds[] */
+static uint32_t gpu_speed_count;        /* number of entries in gpu_profile->speeds[] */
+static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2445,6 +2448,8 @@ step_core_power(void)
 		vote[2] = speed;
 	}
 	core_khz = speeds[vote[2]].khz;
+	gpu_cur_speed_idx = vote[2];
+	gpu_speed_count = perf.gpu_levels;
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
@@ -3861,6 +3866,87 @@ SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKE
     "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
 
 extern int darwin_gpu_memory_report(char *out, size_t room);
+
+static int
+adreno_set_speed(uint32_t idx)
+{
+	uint32_t vote[4] = { 0, 1, idx, HFI_NO_INDEX };
+	uint32_t verdict = 0, waiting = 0, at, number;
+	volatile struct hfi_queue *queue;
+	volatile uint32_t *data;
+	bool answered = false;
+
+	if (!gpu_kept || !gmu_talks || gpu_profile == NULL || gpu_speed_count < 2) {
+		return ENXIO;
+	}
+	if (idx < 1 || idx >= gpu_speed_count) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&hfi_lock);
+	if (idx == gpu_cur_speed_idx) {
+		lck_mtx_unlock(&hfi_lock);
+		return 0;
+	}
+	queue = &hfi->queue[0];
+	data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	at = queue->write % HFI_QUEUE_WORDS;
+	number = ++hfi_number & 0xfff;
+	vote[0] = HFI_GX_BW_PERF_VOTE | (4u << 8) | (number << 20);
+	for (uint32_t i = 0; i < 4; i++) {
+		data[at] = vote[i];
+		at = (at + 1) % HFI_QUEUE_WORDS;
+	}
+	queue->write = at;
+	darwin_barrier();
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
+	for (int i = 0; i < 500 && !answered; i++) {
+		sleep_us(100);
+		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		if (waiting & 1) {
+			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+			answered = hfi_receive(1, number, &verdict);
+		}
+		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+			break;
+		}
+	}
+	hfi_receive(2, ~0u, &waiting);
+	if (!answered || verdict != 0) {
+		lck_mtx_unlock(&hfi_lock);
+		printf("adreno: gpu_speed %u failed: %s (%#x)\n", idx, answered ? "rejected" : "timeout", verdict);
+		return EIO;
+	}
+	gpu_cur_speed_idx = idx;
+	core_khz = gpu_profile->speeds[idx].khz;
+	lck_mtx_unlock(&hfi_lock);
+	printf("adreno: gpu_speed set to %u MHz (index %u)\n", core_khz / 1000, idx);
+	return 0;
+}
+
+static int
+sysctl_gpu_speed SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t val = gpu_cur_speed_idx;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return adreno_set_speed(val);
+}
+
+static int
+sysctl_gpu_mhz SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t mhz = core_khz / 1000;
+	return sysctl_handle_int(oidp, &mhz, 0, req);
+}
+
+SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_gpu_speed, "IU", "active GPU performance level index (1..gpu_levels-1) via GMU HFI vote");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_gpu_mhz, "IU", "current GPU core clock voted to GMU (MHz)");
 
 static int
 sysctl_gpu_memory SYSCTL_HANDLER_ARGS
