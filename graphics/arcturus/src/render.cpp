@@ -1258,7 +1258,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
             // RB_CCU_CNTL keeps GMEM_FAST_CLEAR_DISABLE (0x1u); RB_CCU_CNTL2 (0x88e5) holds cache offsets.
             // FD735 has num_ccu=3, sysmem_per_ccu_depth_cache_size=256 KiB -> colorOffset=0xc0000.
             constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
-            reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
+            reg(stream, REG_A6XX_RB_CCU_CNTL, a7xxRbCcuCntl());
             reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: FULL/FULL, depth=0, color=0xc0000
         } else {
             reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
@@ -1295,7 +1295,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
             reg(stream, 0x00008e06u, 0x02080000u); // A7XX_RB_UNKNOWN_8E06 (FD735 magic)
             reg(stream, 0x00008007u, 0x0u);        // A7XX_GRAS_UNKNOWN_8007
             reg(stream, 0x00008110u, 0x2u);        // A6XX_GRAS_UNKNOWN_8110
-            reg(stream, 0x00008e09u, 0x4u);        // A7XX_RB_UNKNOWN_8E09
+            reg(stream, 0x00008e09u, 0x7u);        // A7XX_RB_UNKNOWN_8E09 (NativeMetal/Mesa A7xx)
             reg(stream, 0x000088e4u, 0x0u);        // A7XX_RB_BLIT_CLEAR_MODE = CLEAR_MODE_SYSMEM (0)
         }
     }
@@ -1317,7 +1317,7 @@ void seedBatchStaticRegs(CommandBuffer::RegShadow& regs, const Options& o) {
         for (const RegWrite& w : kStaticStateTail) regs.hold(w.reg, w.value);
     }
     if (!o.ccuCntl) {
-        regs.hold(REG_A6XX_RB_CCU_CNTL, isA7xx() ? 0x1u : (rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u)));
+        regs.hold(REG_A6XX_RB_CCU_CNTL, isA7xx() ? a7xxRbCcuCntl() : (rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u)));
     }
 }
 
@@ -2758,7 +2758,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         // Mesa 25.0.7 fd7_emit_static_binning_regs + fd6_emit_ccu_cntl(gmem=true):
         // keep A7XX_RB_CCU_CNTL at GMEM_FAST_CLEAR_DISABLE (0x1u), switch RB_BLIT_CLEAR_MODE to CLEAR_MODE_GMEM (1),
         // and clear sysmem-only RB_UNKNOWN_8812 / 8E06 / 8007 (sysmem set 8812=0x3ff, 8E06=0x02080000, CLEAR_MODE=0).
-        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u);
+        reg(stream, REG_A6XX_RB_CCU_CNTL, a7xxRbCcuCntl());
         // FD735: 1536 KiB GMEM, num_ccu=3, sysmem_per_ccu_color_cache_size=64 KiB, gmem_ccu_color_cache_fraction=EIGHTH (3).
         // colorOffset = 0x180000 - (3 * 0x10000 / 8) = 0x17a000 (depth cache at 0, FULL).
         constexpr uint32_t kA735GmemColorOffset = (1536u * 1024u) - (3u * 64u * 1024u / 8u);
@@ -2767,7 +2767,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, 0x00008e06u, 0x0u);
         reg(stream, 0x00008007u, 0x0u);
         reg(stream, 0x00008110u, 0x2u);
-        reg(stream, 0x00008e09u, 0x4u);
+        reg(stream, 0x00008e09u, 0x7u);
         reg(stream, 0x000088e4u, 0x1u); // CLEAR_MODE_GMEM
     } else {
         reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
@@ -3064,7 +3064,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         stream.waitForIdle();
         // Restore A7XX sysmem CCU/binning state cleanly (never write A6XX rbCcuCntlSysmem() into A7XX RB_CCU_CNTL!).
         constexpr uint32_t kA735DepthCache = 3u * 256u * 1024u;
-        reg(stream, REG_A6XX_RB_CCU_CNTL, 0x1u); // GMEM_FAST_CLEAR_DISABLE
+        reg(stream, REG_A6XX_RB_CCU_CNTL, a7xxRbCcuCntl());
         reg(stream, 0x000088e5u, (kA735DepthCache >> 12) << 23); // A7XX_RB_CCU_CNTL2: sysmem FULL/FULL @ 0xc0000
         reg(stream, 0x00008812u, 0x3ffu);
         reg(stream, 0x00008e06u, 0x02080000u);
