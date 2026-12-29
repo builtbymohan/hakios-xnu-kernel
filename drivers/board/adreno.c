@@ -1639,6 +1639,11 @@ image_file(const char *directory, const char *name, uint64_t *size)
  * works: so it is not touched again here, and never freed.
  */
 /* The zap shader's header in a page of ours, as TrustZone wants it; where that page is in physical memory. */
+static inline const char *fw_gmu_name(void)     { return gen7_gpu() ? "gen71100_gmu.bin" : "a660_gmu.bin"; }
+static inline const char *fw_sqe_name(void)     { return gen7_gpu() ? "gen71100_sqe.fw"  : "a660_sqe.fw"; }
+static inline const char *fw_zap_mdt_name(void) { return gen7_gpu() ? "gen71100_zap.mdt" : "a660_zap.mdt"; }
+static inline const char *fw_zap_b02_name(void) { return gen7_gpu() ? "gen71100_zap.b02" : "a660_zap.b02"; }
+
 static bool
 zap_header(uint64_t *phys)
 {
@@ -1647,7 +1652,7 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_zap_mdt_name(), &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -1685,7 +1690,7 @@ step_zap_signature(void)
 	uint64_t header = 0, answer = ~0ull;
 	int32_t result;
 
-	announce("find the zap shader's header, fw/a660_zap.mdt, in the small image that came with the kernel");
+	announce("find the zap shader's header, fw/gen71100_zap.mdt (or a660_zap.mdt), in the small image that came with the kernel");
 	if (!zap_header(&header)) {
 		return false;
 	}
@@ -1746,8 +1751,8 @@ step_gmu_space(void)
 	if (!cx_ready()) {
 		return false;
 	}
-	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	announce("find the GMU's firmware, fw/gen71100_gmu.bin (or a660_gmu.bin), in the small image, and make the memory it asks for");
+	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_gmu_name(), &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
@@ -2710,8 +2715,8 @@ step_core_space(void)
 	if (private) {
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
-	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	announce("make the 3D core's memory: its ring, its microcode (fw/gen71100_sqe.fw or a660_sqe.fw), a page to try writing to");
+	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_sqe_name(), &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -2793,7 +2798,7 @@ step_zap_load(void)
 	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
 	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
 	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
-	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.b02", &size);
+	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_zap_b02_name(), &size);
 	if (segment == NULL || size == 0 || size > 0x1000) {
 		return false;
 	}
@@ -4967,7 +4972,7 @@ darwin_display_scan(uint32_t *frame, uint32_t *line)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	const char *const files[] = { fw_gmu_name(), fw_sqe_name(), fw_zap_mdt_name(), fw_zap_b02_name() };
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
 	const char *missing = NULL;
