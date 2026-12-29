@@ -38,13 +38,16 @@ enum class PixelFormat : uint32_t {
     kR8Unorm = 10,
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
     // storage path alike (fd6_format_table.c's VTC rows), WZYX; an integer one is read as texture2d<uint> or <int>
+    kR8UnormSrgb = 11,
     kR8Snorm = 12,
     kR8Uint = 13,
     kR8Sint = 14,
     kR16Snorm = 22,
+    kRG8UnormSrgb = 31,
     kRG8Snorm = 32,
     kRG8Uint = 33,
     kRG8Sint = 34,
+    kABGR4Unorm = 42,
     kR32Sint = 54,
     kRG16Unorm = 60,
     kRG16Snorm = 62,
@@ -76,6 +79,8 @@ enum class PixelFormat : uint32_t {
     kRGBA16Float = 115,
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
+    kRGB10A2Uint = 91,
+    kRGB9E5Float = 93,
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
     kRGBA32Uint = 123,
     kRGBA32Float = 125,

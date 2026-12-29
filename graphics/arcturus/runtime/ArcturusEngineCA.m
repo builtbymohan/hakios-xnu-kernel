@@ -6138,6 +6138,7 @@ HM_REFUSES_OUT_LOUD
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _heap; }
+- (int)setOwnerWithIdentity:(unsigned)task_id_token { (void)task_id_token; return 0; }
 - (NSUInteger)heapOffset                    { return _heapOffset; }
 - (BOOL)isAliasable                         { return _aliasable; }
 /* a buffer is its own kernel allocation, as a texture is: record the flag so -isAliasable reflects the call */

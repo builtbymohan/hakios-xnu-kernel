@@ -36,6 +36,7 @@ constexpr FormatInfo kFormats[] = {
     // swizzle reads (0, 0, 0, a) as Metal's A8Unorm does (fd6_format_table.c:53 _TC(A8_UNORM, A8_UNORM, WZYX))
     {PixelFormat::kA8Unorm, FMT6_A8_UNORM, 1, WZYX, true, false, kElemFloat, "A8Unorm"},
     {PixelFormat::kR8Unorm, FMT6_8_UNORM, 1, WZYX, false, false, kElemFloat, "R8Unorm"},
+    {PixelFormat::kR8UnormSrgb, FMT6_8_UNORM, 1, WZYX, false, true, kElemFloat, "R8Unorm_sRGB"},
     {PixelFormat::kR8Snorm, FMT6_8_SNORM, 1, WZYX, false, false, kElemFloat, "R8Snorm"},
     {PixelFormat::kR8Uint, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "R8Uint"},
     {PixelFormat::kR8Sint, FMT6_8_SINT, 1, WZYX, false, false, kElemInt, "R8Sint"},
@@ -61,12 +62,14 @@ constexpr FormatInfo kFormats[] = {
     // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
     // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
     {PixelFormat::kR16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "R16Unorm"},
     {PixelFormat::kR16Uint, FMT6_16_UINT, 2, WZYX, false, false, kElemUint, "R16Uint"},
     {PixelFormat::kR16Sint, FMT6_16_SINT, 2, WZYX, false, false, kElemInt, "R16Sint"},
     {PixelFormat::kRG8Unorm, FMT6_8_8_UNORM, 2, WZYX, false, false, kElemFloat, "RG8Unorm"},
+    {PixelFormat::kRG8UnormSrgb, FMT6_8_8_UNORM, 2, WZYX, false, true, kElemFloat, "RG8Unorm_sRGB"},
     {PixelFormat::kRG16Float, FMT6_16_16_FLOAT, 4, WZYX, false, false, kElemFloat, "RG16Float"},
     {PixelFormat::kRG32Float, FMT6_32_32_FLOAT, 8, WZYX, false, false, kElemFloat, "RG32Float"},
     {PixelFormat::kR32Uint, FMT6_32_UINT, 4, WZYX, false, false, kElemUint, "R32Uint"},
@@ -87,6 +90,8 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGR10_XR_sRGB, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, true, kElemFloat, "BGR10_XR_sRGB"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
+    {PixelFormat::kRGB10A2Uint, FMT6_10_10_10_2_UINT, 4, WZYX, true, false, kElemUint, "RGB10A2Uint"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float"},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
     {PixelFormat::kRGBA32Float, FMT6_32_32_32_32_FLOAT, 16, WZYX, true, false, kElemFloat, "RGBA32Float"},
