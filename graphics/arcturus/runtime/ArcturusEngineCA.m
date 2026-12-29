@@ -2295,6 +2295,7 @@ HM_REFUSES_OUT_LOUD
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
 	NSString *_label;
+	BOOL _supportIndirectCommandBuffers;
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device kernel:(arcturus_engine_kernel *)kernel descriptor:(id)descriptor;
 - (arcturus_engine_kernel *)darwinKernel;
@@ -7027,6 +7028,7 @@ HM_REFUSES_OUT_LOUD
 	_device = [device retain];
 	_kernel = kernel;
 	_label = [[descriptor label] copy];
+	_supportIndirectCommandBuffers = [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] ? [descriptor supportIndirectCommandBuffers] : NO;
 	return self;
 }
 
@@ -7048,7 +7050,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)staticThreadgroupMemoryLength { return arcturus_engine_kernel_threadgroup_memory(_kernel); }
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
-- (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
+- (BOOL)supportIndirectCommandBuffers       { return _supportIndirectCommandBuffers; }
 
 @end
 
