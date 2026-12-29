@@ -516,9 +516,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (o.invalidateCmd) {
         // whatever state loads are still queued for any stage are dropped before the new program's
         if (a6xx::isA7xx()) {
-            // A7XX HLSQ_INVALIDATE_CMD (0xab1f): bits 0..7 (VS..CS_STATE, CS_IBO, GFX_IBO),
-            // bits 9..16 (8-bit CS_BINDLESS), bits 17..24 (8-bit GFX_BINDLESS) = 0x01fffeff.
-            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, 0x01fffeffu);
+            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, spUpdateCntlAll());
             stream.waitForIdle();
         } else {
             reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,

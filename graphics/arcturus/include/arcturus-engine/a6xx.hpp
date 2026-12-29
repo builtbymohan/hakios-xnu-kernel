@@ -1647,6 +1647,9 @@ constexpr uint32_t hlsqInvalidateCmdAll() {
            field(0x1f, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__SHIFT, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS__MASK) |
            field(0x1f, A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__SHIFT, A6XX_HLSQ_INVALIDATE_CMD_GFX_BINDLESS__MASK);
 }
+// A7XX_SP_UPDATE_CNTL (0xab1f, Mesa a6xx.xml.h:15234): bits 0..7 (VS..CS_STATE, CS_UAV, GFX_UAV),
+// bits 9..16 (8-bit CS_BINDLESS), bits 17..24 (8-bit GFX_BINDLESS).
+constexpr uint32_t spUpdateCntlAll() { return 0x01fffeffu; }
 // RB_CCU_CNTL for rendering to memory on this chip: depth cache at 0, color cache after it, both full size
 // (the color offset is the depth cache's size: num_ccu * sysmem_per_ccu_depth_cache_size; the offsets' bit 21 goes
 // in the _HI fields, which 0x20000 does not reach)
