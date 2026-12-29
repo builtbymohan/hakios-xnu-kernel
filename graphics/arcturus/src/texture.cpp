@@ -600,6 +600,30 @@ uint64_t Texture::stencilPlaneBytes() const {
     return desc_.samples > 1 ? s8MsaaBytes(desc_.width, desc_.height, desc_.samples) : s8Bytes(desc_.width, desc_.height);
 }
 
+// Per-depth-target LRZ layout (fdl6_lrz_layout_init math for a6xx/a7xx):
+//   1 sample  -> 8x8 tile block
+//   2 samples -> 8x4 tile block
+//   4 samples -> 4x4 tile block
+//   8 samples -> 4x2 tile block
+// Each LRZ entry is 2 bytes; row pitch is aligned to 64 B (GRAS_LRZ_BUFFER_PITCH >> 5),
+// layer size to 4096 B, and fast-clear metadata buffer to 512 B.
+Texture::LrzLayout Texture::computeLrzLayout(uint32_t width, uint32_t height, uint32_t samples, uint32_t layers) {
+    LrzLayout out{};
+    if (width == 0 || height == 0 || layers == 0) return out;
+    const uint32_t blockW = samples >= 4 ? 4u : 8u;
+    const uint32_t blockH = samples >= 8 ? 2u : (samples >= 2 ? 4u : 8u);
+    out.width = (width + blockW - 1u) / blockW;
+    out.height = (height + blockH - 1u) / blockH;
+    out.pitch = (out.width * 2u + 63u) & ~63u;
+    out.arrayPitch = (out.pitch * out.height + 4095u) & ~4095u;
+    out.size = out.arrayPitch * layers;
+    // Fast-clear buffer: 2 bits per 256-byte chunk, rounded up to 512 B minimum.
+    const uint32_t chunks = (out.size + 255u) / 256u;
+    const uint32_t fcRaw = (chunks + 3u) / 4u;
+    out.fastClearSize = (fcRaw + 511u) & ~511u;
+    return out;
+}
+
 TextureLevel Texture::level(uint32_t l) const {
     if (surface_ != 0 || desc_.mipLevels <= 1) return TextureLevel{0, pitch_, desc_.width, desc_.height};
     // (a level past the texture's is the caller's to refuse, and some ask before they refuse -- a draw's default

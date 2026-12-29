@@ -1349,3 +1349,27 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
 }
+
+TEST(lrz_layout_matches_fdl6) {
+    // 1x MSAA (8x8 blocks): 1236x2750 -> 155x344 tiles, pitch 320 B (aligned to 64), layer 110592 B (aligned to 4096)
+    const auto l1 = Texture::computeLrzLayout(1236, 2750, 1, 1);
+    CHECK_EQ(l1.width, 155u);
+    CHECK_EQ(l1.height, 344u);
+    CHECK_EQ(l1.pitch, 320u);
+    CHECK_EQ(l1.arrayPitch, 110592u);
+    CHECK_EQ(l1.size, 110592u);
+    CHECK_EQ(l1.fastClearSize, 512u);
+
+    // 4x MSAA (4x4 blocks): 256x256 -> 64x64 tiles, pitch 128 B, layer 8192 B, 2 layers = 16384 B
+    const auto l4 = Texture::computeLrzLayout(256, 256, 4, 2);
+    CHECK_EQ(l4.width, 64u);
+    CHECK_EQ(l4.height, 64u);
+    CHECK_EQ(l4.pitch, 128u);
+    CHECK_EQ(l4.arrayPitch, 8192u);
+    CHECK_EQ(l4.size, 16384u);
+    CHECK_EQ(l4.fastClearSize, 512u);
+
+    // Zero dimensions produce empty layout
+    const auto l0 = Texture::computeLrzLayout(0, 256, 1, 1);
+    CHECK_EQ(l0.size, 0u);
+}

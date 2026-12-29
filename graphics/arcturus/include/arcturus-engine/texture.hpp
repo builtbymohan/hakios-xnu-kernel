@@ -307,6 +307,17 @@ public:
     uint64_t stencilOffset() const;
     uint64_t stencilPitch() const;
     uint64_t stencilPlaneBytes() const;
+    // Per-depth-target Low-Resolution Z (LRZ) layout parameters (fdl6_lrz_layout_init math).
+    struct LrzLayout {
+        uint32_t width = 0;         // LRZ tiles across
+        uint32_t height = 0;        // LRZ tiles down
+        uint32_t pitch = 0;         // row pitch in bytes (aligned to 64 B; GRAS_LRZ_BUFFER_PITCH >> 5)
+        uint32_t arrayPitch = 0;    // single layer size in bytes (aligned to 4096 B)
+        uint32_t size = 0;          // total LRZ buffer bytes across layers
+        uint32_t fastClearSize = 0; // LRZ fast-clear buffer bytes (aligned to 512 B)
+    };
+    static LrzLayout computeLrzLayout(uint32_t width, uint32_t height, uint32_t samples, uint32_t layers);
+    LrzLayout lrzLayout() const { return computeLrzLayout(desc_.width, desc_.height, desc_.samples, desc_.type == TextureType::k2DArray ? desc_.depth : 1u); }
     PixelFormat format() const { return desc_.format; }
     TextureType type() const { return desc_.type; }
     uint32_t samples() const { return desc_.samples; }   // 1, or a multisample texture's 2 or 4 (each pixel's samples side by side)
