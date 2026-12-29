@@ -1050,6 +1050,7 @@ HM_REFUSES_OUT_LOUD
 @implementation ArcturusIndirectCommandBuffer
 + (void)load { hm_adopt(self, @protocol(MTLIndirectCommandBuffer), "MTLIndirectCommandBuffer"); }
 HM_REFUSES_OUT_LOUD
+- (MTLResourceID)gpuResourceID { MTLResourceID rid = { 0 }; return rid; }
 - (instancetype)initWithDevice:(id<MTLDevice>)device maxCommandCount:(NSUInteger)maxCount compute:(BOOL)isCompute
 {
 	return [self initWithDevice:device maxCommandCount:maxCount render:!isCompute compute:isCompute];
@@ -4028,6 +4029,11 @@ hm_print_callers(const char *what)
 	(void)textureType; (void)pixelFormat; (void)sampleCount;
 	return MTLSizeMake(0, 0, 0);
 }
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount sparsePageSize:(NSInteger)sparsePageSize
+{
+	(void)textureType; (void)pixelFormat; (void)sampleCount; (void)sparsePageSize;
+	return MTLSizeMake(0, 0, 0);
+}
 
 /* the GPU memory this device has allocated and not given back (arcturus-engine counts every buffer it asks the kernel
  * for); Resident Evil 4 sizes what it keeps resident by it */
@@ -6626,6 +6632,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 - (BOOL)isSparse                    { return NO; }
 - (NSUInteger)firstMipmapInTail     { return 0; }
 - (NSUInteger)tailSizeInBytes       { return 0; }
+- (int)setOwnerWithIdentity:(unsigned)task_id_token { (void)task_id_token; return 0; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 /* the identity: red 2, green 3, blue 4, alpha 5 (MTLTextureSwizzle). The catch-all's zeros would be four
  * MTLTextureSwizzleZero, a texture every channel of which reads 0. */
@@ -7007,6 +7014,7 @@ HM_REFUSES_OUT_LOUD
 }
 
 HM_REFUSES_OUT_LOUD
+- (NSUInteger)forwardProgressUsage { return 0; }
 
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device kernel:(arcturus_engine_kernel *)kernel descriptor:(id)descriptor
 {
@@ -9704,6 +9712,9 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (id)device { return [_commandBuffer device]; }
+/* Unified shared memory: GPU and CPU see the same pages (cache coherency handled by command buffer barriers). */
+- (void)synchronizeResource:(id<MTLResource>)resource { (void)resource; }
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level { (void)texture; (void)slice; (void)level; }
 
 /* a buffer of another device, or an object standing in for one, cannot be bound here; said by name */
 static arcturus_engine_buffer *
