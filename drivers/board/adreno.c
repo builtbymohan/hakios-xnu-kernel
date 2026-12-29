@@ -2382,6 +2382,8 @@ static uint32_t gpu_speed_count;        /* number of entries in gpu_profile->spe
 static uint32_t gpu_dvfs_on = 1;        /* automatic idle downclock to index 1 (220 MHz) */
 static uint32_t gpu_idle_ms = 150;      /* idle ms before dropping to lowest speed */
 static uint64_t gpu_last_submit_at;     /* mach_absolute_time() of last submission */
+static uint64_t gpu_submits;            /* accepted GPU submissions since boot */
+static uint64_t gpu_dvfs_switches;      /* completed GMU clock transitions since boot */
 static uint32_t dvfs_armed;             /* 1 while dvfs_idle_call is scheduled */
 static thread_call_t dvfs_idle_call;
 static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);
@@ -3941,6 +3943,7 @@ adreno_set_speed(uint32_t idx)
 	}
 	gpu_cur_speed_idx = idx;
 	core_khz = gpu_profile->speeds[idx].khz;
+	__atomic_fetch_add(&gpu_dvfs_switches, 1, __ATOMIC_RELAXED);
 	lck_mtx_unlock(&hfi_lock);
 	printf("adreno: gpu_speed set to %u MHz (index %u)\n", core_khz / 1000, idx);
 	return 0;
@@ -4054,6 +4057,20 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
     sysctl_gpu_speed, "IU", "active GPU performance level index (1..gpu_levels-1) via GMU HFI vote");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_max_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gpu_max_speed, "IU", "Low Power Mode max GPU performance level cap (1..gpu_levels-1)");
+static int
+sysctl_gpu_stats SYSCTL_HANDLER_ARGS
+{
+	char buf[192];
+	uint32_t done = core_scratch.memory != NULL ? *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) : 0;
+	snprintf(buf, sizeof(buf),
+	    "submits=%llu done_fence=%u last_fence=%u recoveries=%u dvfs_switches=%llu mhz=%u max_idx=%u dvfs=%u idle_ms=%u",
+	    __atomic_load_n(&gpu_submits, __ATOMIC_RELAXED), done, gpu_fence, gpu_recoveries,
+	    __atomic_load_n(&gpu_dvfs_switches, __ATOMIC_RELAXED), core_khz / 1000, gpu_max_speed_idx, gpu_dvfs_on, gpu_idle_ms);
+	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+
+SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_gpu_stats, "A", "GPU profiling counters (submits, fences, recoveries, dvfs_switches, mhz)");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sysctl_gpu_mhz, "IU", "current GPU core clock voted to GMU (MHz)");
 SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_dvfs_on, 0,
@@ -4247,6 +4264,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
+	__atomic_fetch_add(&gpu_submits, 1, __ATOMIC_RELAXED);
 	ring_time(gpu_fence, 0);
 	if (gen7_gpu()) {
 		/* A7XX (freedreno_gpu_event.h): clean before invalidating CCU */
