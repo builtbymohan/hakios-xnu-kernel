@@ -47,6 +47,7 @@ enum class PixelFormat : uint32_t {
     kRG8Snorm = 32,
     kRG8Uint = 33,
     kRG8Sint = 34,
+    kA1BGR5Unorm = 41,
     kABGR4Unorm = 42,
     kR32Sint = 54,
     kRG16Unorm = 60,

@@ -93,6 +93,7 @@ enum a6xx_format : uint32_t {
     FMT6_8_UNORM = 3,              // a6xx.xml.h:64   R8Unorm
     FMT6_4_4_4_4_UNORM = 8,        // a6xx.xml:37     ABGR4Unorm with SWAP = XYZW (fd6_format_table.c:119 _TC(A4B4G4R4_UNORM))
     FMT6_5_5_5_1_UNORM = 10,       // a6xx.xml.h:69   BGR5A1Unorm with SWAP = WXYZ (fd6_format_table.c:111 _TC(B5G5R5A1_UNORM))
+    FMT6_1_5_5_5_UNORM = 12,       // a6xx.xml:39     A1BGR5Unorm linear TP (fd6_format_table.c:409-432, rbFmt 5_5_5_1_UNORM)
     FMT6_5_6_5_UNORM = 14,         // a6xx.xml.h:71   B5G6R5Unorm with SWAP = WXYZ (fd6_format_table.c:108 _TC(B5G6R5_UNORM))
     FMT6_8_UINT = 5,               // a6xx.xml.h:66   a stencil plane (S8_UINT: fd6_format_table.c, the 2D engine's clear of it)
     FMT6_16_UNORM = 21,            // a6xx.xml.h:77   R16Unorm (fd6_format_table.c:70 VTC)

@@ -62,6 +62,7 @@ constexpr FormatInfo kFormats[] = {
     // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
     // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    {PixelFormat::kA1BGR5Unorm, FMT6_1_5_5_5_UNORM, 2, WXYZ, true, false, kElemFloat, "A1BGR5Unorm", false, false, false, 1, 1, FMT6_5_5_5_1_UNORM},
     {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
