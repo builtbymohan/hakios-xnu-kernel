@@ -1104,16 +1104,15 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE), 0u);
         CHECK_EQ(less.reg(REG_A6XX_RB_LRZ_CNTL), A6XX_RB_LRZ_CNTL_ENABLE);
         const uint32_t expectedLess = A6XX_GRAS_LRZ_CNTL_ENABLE | A6XX_GRAS_LRZ_CNTL_LRZ_WRITE |
-                                      A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE | A6XX_GRAS_LRZ_CNTL_DIR(2u) |
-                                      A6XX_GRAS_LRZ_CNTL_DIR_WRITE | A6XX_GRAS_LRZ_CNTL_DISABLE_ON_WRONG_DIR |
+                                      A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE | A6XX_GRAS_LRZ_CNTL_DIR(1u) |
                                       A6XX_GRAS_LRZ_CNTL_Z_FUNC(adreno_compare_func(1u));
         CHECK_EQ(less.reg(REG_A6XX_GRAS_LRZ_CNTL), expectedLess);
 
-        // GreaterEqual + write sets GREATER and DIR(1)
+        // GreaterEqual + write sets GREATER and LRZ_DIR_GE (2)
         Encoded ge = encodeLrz(6u, true, false, kRegidNone);
         CHECK(ge.ok);
         CHECK_EQ(ge.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_GREATER, A6XX_GRAS_LRZ_CNTL_GREATER);
-        CHECK_EQ(ge.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_DIR__MASK, A6XX_GRAS_LRZ_CNTL_DIR(1u));
+        CHECK_EQ(ge.reg(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_DIR__MASK, A6XX_GRAS_LRZ_CNTL_DIR(2u));
 
         // Fragment discard (hasKill) drops LRZ_WRITE / DIR_WRITE while keeping early-Z test
         Encoded kill = encodeLrz(1u, true, true, kRegidNone);

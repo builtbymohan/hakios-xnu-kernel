@@ -1891,6 +1891,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (a6xx::isA7xx()) {
             reg(sLrz, REG_A7XX_GRAS_LRZ_CNTL2, 0);
             reg(sLrz, REG_A7XX_RB_LRZ_CNTL2, 0);
+            reg(sLrz, 0x00008113u, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));   // A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO
         }
         const uint32_t lrzPitch = A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH(lrzLayout.pitch) |
                                   A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH(lrzLayout.arrayPitch);
@@ -1902,6 +1903,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (a6xx::isA7xx()) {
             reg(sLrz, REG_A7XX_GRAS_LRZ_CNTL2, 0);
             reg(sLrz, REG_A7XX_RB_LRZ_CNTL2, 0);
+            reg(sLrz, 0x00008113u, 0u);                                                 // A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO
         }
         regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
     }
@@ -2283,10 +2285,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (useLrz) {
             uint32_t dir = 0u;
             bool greater = false;
-            if (draw.depth.compare == 1u || draw.depth.compare == 3u) {         // Less / LessEqual
-                dir = 2u;
-            } else if (draw.depth.compare == 4u || draw.depth.compare == 6u) {  // Greater / GreaterEqual
+            if (draw.depth.compare == 1u || draw.depth.compare == 3u) {         // Less / LessEqual -> LRZ_DIR_LE (1)
                 dir = 1u;
+            } else if (draw.depth.compare == 4u || draw.depth.compare == 6u) {  // Greater / GreaterEqual -> LRZ_DIR_GE (2)
+                dir = 2u;
                 greater = true;
             }
             uint32_t grasLrz = 0u;
@@ -2295,10 +2297,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 const bool lrzWrite = depthTest && draw.depth.write && !fs.hasKill && !stencilWrites;
                 grasLrz = A6XX_GRAS_LRZ_CNTL_ENABLE |
                           A6XX_GRAS_LRZ_CNTL_DIR(dir) |
-                          A6XX_GRAS_LRZ_CNTL_DISABLE_ON_WRONG_DIR |
                           A6XX_GRAS_LRZ_CNTL_Z_FUNC(adreno_compare_func(draw.depth.compare));
                 if (depthTest) grasLrz |= A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE;
-                if (lrzWrite) grasLrz |= A6XX_GRAS_LRZ_CNTL_LRZ_WRITE | A6XX_GRAS_LRZ_CNTL_DIR_WRITE;
+                if (lrzWrite) grasLrz |= A6XX_GRAS_LRZ_CNTL_LRZ_WRITE;
                 if (greater) grasLrz |= A6XX_GRAS_LRZ_CNTL_GREATER;
                 rbLrz = A6XX_RB_LRZ_CNTL_ENABLE;
             }
@@ -4143,6 +4144,37 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     encodeOptions.deadMrt = gmem ? uint8_t(plan.dead) : uint8_t(0);
     encodeOptions.staticsExcludeLo = uint8_t(staticsExclude_);
     encodeOptions.staticsExcludeHi = uint8_t(staticsExclude_ >> 8);
+    // Per-pass LRZ buffer: allocated once when a pass clears depth (exact initial value: 0xffff for 1.0, 0x0000 for 0.0)
+    // and lrz_ is enabled. Kept alive by piece() for the command buffer's lifetime.
+    RenderPass lrzPass = pass;
+    if (lrz_ && pass.depth != nullptr) {
+        if (joins && open_->pass.lrzGpuAddress != 0) {
+            lrzPass.lrzGpuAddress = open_->pass.lrzGpuAddress;
+            encodeOptions.lrzEnable = true;
+            encodeOptions.lrzOff = false;
+        } else if (!joins && pass.depthLoad == LoadAction::kClear) {
+            const Texture::LrzLayout lrzLayout = pass.depth->lrzLayout();
+            if (lrzLayout.size != 0) {
+                Piece lrzPiece;
+                std::string lrzWhy;
+                if (piece(lrzLayout.size, &lrzPiece, &lrzWhy) && lrzPiece.contents() != nullptr) {
+                    std::memset(lrzPiece.contents(), pass.clearDepth >= 0.5 ? 0xff : 0x00, lrzLayout.size);
+#if defined(__aarch64__)
+                    {
+                        uint8_t* p = static_cast<uint8_t*>(lrzPiece.contents());
+                        for (uint32_t off = 0; off < lrzLayout.size; off += 64u) {
+                            __asm__ volatile("dc civac, %0" :: "r"(p + off) : "memory");
+                        }
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+#endif
+                    lrzPass.lrzGpuAddress = lrzPiece.gpuAddress();
+                    encodeOptions.lrzEnable = true;
+                    encodeOptions.lrzOff = false;
+                }
+            }
+        }
+    }
     // The state a draw's program and pass alone decide (render::Options' zsNone, mrt, msaaOff, renderCntl, lrzOff, vpc,
     // fsInputs, fsOutputs: register writes and nothing else) is not encoded again for a draw whose program, blending,
     // sample count and options are the last draw's in this pass: deduplication dropped every word of it anyway, and
@@ -4248,7 +4280,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         std::string vWhy;
         drawstats::staticChecked.fetch_add(1, std::memory_order_relaxed);
         const std::vector<uint32_t>& was = open_->statics[size_t(staticFound)].copy;
-        if (render::encodeInPass(vBody, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &vWhy, encodeOptions,
+        if (render::encodeInPass(vBody, program, lrzPass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &vWhy, encodeOptions,
                                  gmem ? &plan : nullptr, afterFetch, &vStatic, false) &&
             vStatic.words() != was) {
             drawstats::staticMismatch.fetch_add(1, std::memory_order_relaxed);
@@ -4282,7 +4314,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
-    if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
+    if (!render::encodeInPass(body, program, lrzPass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
                               gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0 ? &staticWords : nullptr, staticFound >= 0)) {
         gmemClears_ = 0;
         return refuseWork(why);
@@ -4299,7 +4331,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
-        if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
+        if (!render::encodeInPass(bodySys, program, lrzPass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
                                   sysOptions, nullptr, joins && open_->lastFetched)) {
             gmemClears_ = 0;
             return refuseWork(why);
@@ -4325,7 +4357,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
         open_ = takePass();
-        open_->pass = pass;
+        open_->pass = lrzPass;
         open_->options = options;
         open_->table = passTable.gpuAddress();
         // (what was undefined as the pass opened, before its own writes make it defined: a Load of it loads nothing)

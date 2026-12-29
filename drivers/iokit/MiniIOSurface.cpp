@@ -268,7 +268,7 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * makes its surfaces, there was no such piece any more (213452-run.log, 214528-run.log) -- the kernel's memory below 4 GB is
  * a window of some 190 MB, taken in pages by then.
  */
-#define SCANOUT_SLOTS   8
+#define SCANOUT_SLOTS   12
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
@@ -918,8 +918,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		char who[32] = "";
 
 		/* (QuartzCore's own frames for the display ask for the memory region "PurpleGfxMem", the display's on Apple's phones;
-		 * the window server's other surfaces of the display's size -- one more at start, made without -- took a piece each
-		 * otherwise, and the third frame CoreAnimation shows found none: a third of the frames copied, scan5's run) */
+		 * other 828x1792 surfaces -- wallpapers, screenshots, non-PurpleGfxMem -- must NOT consume scanout slots, otherwise
+		 * backboardd's 3rd swapchain surface gets none and every 3rd frame falls back to CPU bilinear, causing horizontal shake.) */
 		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
 
 		proc_selfname(who, sizeof(who));

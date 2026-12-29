@@ -1527,26 +1527,45 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 {
 	MiniIOSurface * s = surfaces[0];
 	int32_t src[4], dst[4];
+	static uint32_t missLog;
 
 	if (!fScanoutOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
 		return NULL;
 	}
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
 		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			if (missLog++ < 5) {
+				IOLog("MiniIOMobileFramebuffer: scanout miss: layer %u non-zero (%u)\n", layer, swapWord(swap, SWAP_SURFACE(layer)));
+			}
 			return NULL;
 		}
 	}
 	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
+		if (missLog++ < 5) {
+			IOLog("MiniIOMobileFramebuffer: scanout miss: surf %u bpe=%u planes=%u\n", swapWord(swap, SWAP_SURFACE(0)), s->info.bytesPerElement, s->info.planeCount);
+		}
 		return NULL;
 	}
 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
 	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
 	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
+		if (missLog++ < 5) {
+			IOLog("MiniIOMobileFramebuffer: scanout miss: surf %u rect src=(%d,%d,%d,%d) dst=(%d,%d,%d,%d) target=%ux%u/%ux%u\n",
+			    swapWord(swap, SWAP_SURFACE(0)), src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], s->info.width, s->info.height, fWidth, fHeight);
+		}
 		return NULL;
 	}
 	*address = MiniIOSurfaceScanoutAddress(s);
-	return *address != 0 && (*address & 63) == 0 ? s : NULL;
+	if (*address == 0 || (*address & 63) != 0) {
+		if (missLog++ < 2) {
+			IOLog("MiniIOMobileFramebuffer: scanout miss: surf %u %ux%u bpr=%u addr=%#llx phys=%#llx off=%u\n",
+			    swapWord(swap, SWAP_SURFACE(0)), s->info.width, s->info.height, s->info.bytesPerRow,
+			    (unsigned long long) *address, (unsigned long long) s->scanoutPhys, s->info.offset);
+		}
+		return NULL;
+	}
+	return s;
 }
 
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is

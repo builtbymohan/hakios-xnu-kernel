@@ -685,6 +685,7 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
+static BOOL hm_lrz_on(void);                          /* metal_lrz=1 (or /private/var/tmp/darwin-lrz): early-Z LRZ */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
@@ -7570,6 +7571,7 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_lrz(_cb, hm_lrz_on());
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
@@ -8263,6 +8265,41 @@ hm_binning_on(void)
 		}
 	}
 	return on != 0 && (hm_gmem_off() & 16) == 0;
+}
+
+/*
+ * Early-Z Low-Resolution Z (LRZ) for cleared depth passes -- off by default until verified live on device
+ * (metal_lrz=1 turns it on, and /private/var/tmp/darwin-lrz overrides it at runtime every 128 CBs). */
+static BOOL
+hm_lrz_on(void)
+{
+	static int base = -1;
+	static int live = -1;
+	static unsigned calls;
+
+	if (base < 0) {
+		char val[64] = "";
+
+		base = 0;
+		if (hm_boot_arg_value("metal_lrz=", val, sizeof(val))) {
+			base = atoi(val) != 0;
+		}
+	}
+	if ((calls++ & 127u) == 0) {
+		FILE *f = fopen("/private/var/tmp/darwin-lrz", "r");
+
+		if (f != NULL) {
+			char buf[16] = "";
+
+			if (fgets(buf, sizeof(buf), f) != NULL) {
+				live = atoi(buf) != 0;
+			}
+			fclose(f);
+		} else {
+			live = -1;
+		}
+	}
+	return (live >= 0 ? live : base) != 0;
 }
 
 /* metal_fps=draws: each draw of a sysmem pass timed alone, by program (only sysmem passes are: without metal_gmem=1) */
