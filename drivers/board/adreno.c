@@ -2380,6 +2380,10 @@ static uint32_t gpu_boost_speed_idx;    /* target index on submit (boot adreno_s
 static uint32_t gpu_max_speed_idx;      /* Low Power Mode cap (1..gpu_levels-1) */
 static uint32_t gpu_speed_count;        /* number of entries in gpu_profile->speeds[] */
 static uint32_t gpu_dvfs_on = 1;        /* automatic idle downclock to index 1 (220 MHz) */
+static uint32_t gpu_thermal_on = 1;     /* automatic thermal throttling curve (78C->550, 86C->220, <=70C->full) */
+static uint32_t gpu_thermal_cap;        /* 0 = no thermal cap, else max speed index */
+static uint64_t gpu_thermal_last_at;    /* mach_absolute_time() of last tsens1 read */
+static int32_t gpu_last_temp_c10 = -2730;
 static uint32_t gpu_idle_ms = 150;      /* idle ms before dropping to lowest speed */
 static uint64_t gpu_last_submit_at;     /* mach_absolute_time() of last submission */
 static uint64_t gpu_submits;            /* accepted GPU submissions since boot */
@@ -3988,12 +3992,42 @@ adreno_dvfs_idle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __
 	adreno_dvfs_schedule_ms(rem_ms);
 }
 
+static int32_t adreno_read_temp_c10(void);
+
 static void
 adreno_dvfs_touch(void)
 {
-	__atomic_store_n(&gpu_last_submit_at, mach_absolute_time(), __ATOMIC_RELAXED);
+	const uint64_t now = mach_absolute_time();
+	__atomic_store_n(&gpu_last_submit_at, now, __ATOMIC_RELAXED);
 	if (!gpu_dvfs_on || gpu_speed_count < 2) {
 		return;
+	}
+	if (gpu_thermal_on) {
+		uint64_t since_ns = 0;
+		const uint64_t last_t = __atomic_load_n(&gpu_thermal_last_at, __ATOMIC_RELAXED);
+		if (now > last_t) {
+			absolutetime_to_nanoseconds(now - last_t, &since_ns);
+		}
+		if (last_t == 0 || since_ns >= 500ULL * NSEC_PER_MSEC) {
+			__atomic_store_n(&gpu_thermal_last_at, now, __ATOMIC_RELAXED);
+			int32_t tc10 = adreno_read_temp_c10();
+			if (tc10 > -1000) {
+				gpu_last_temp_c10 = tc10;
+				uint32_t new_cap = gpu_thermal_cap;
+				if (tc10 >= 860) {
+					new_cap = 1;
+				} else if (tc10 >= 780) {
+					new_cap = gpu_speed_count > 2 ? 2 : 1;
+				} else if (tc10 <= 700) {
+					new_cap = 0;
+				}
+				if (new_cap != gpu_thermal_cap) {
+					gpu_thermal_cap = new_cap;
+					printf("adreno: thermal cap -> %u at %d.%d C\n",
+					    new_cap, tc10 / 10, tc10 % 10 < 0 ? -(tc10 % 10) : tc10 % 10);
+				}
+			}
+		}
 	}
 	if (dvfs_idle_call == NULL) {
 		dvfs_idle_call = thread_call_allocate_with_options(adreno_dvfs_idle_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
@@ -4001,6 +4035,9 @@ adreno_dvfs_touch(void)
 	uint32_t target = gpu_boost_speed_idx;
 	if (gpu_max_speed_idx >= 1 && target > gpu_max_speed_idx) {
 		target = gpu_max_speed_idx;
+	}
+	if (gpu_thermal_on && gpu_thermal_cap >= 1 && target > gpu_thermal_cap) {
+		target = gpu_thermal_cap;
 	}
 	if (__atomic_load_n(&gpu_cur_speed_idx, __ATOMIC_RELAXED) != target) {
 		(void)adreno_set_speed(target);
@@ -4077,6 +4114,10 @@ SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_
     "automatic GPU idle downclock to lowest speed and boost on submit (0: off, 1: on)");
 SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_idle_ms, 0,
     "milliseconds idle before GPU downclocks to lowest speed (20..5000)");
+SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_thermal_throttle, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_thermal_on, 0,
+    "automatic GPU thermal throttling curve (78C->550MHz, 86C->220MHz, <=70C->full)");
+SYSCTL_INT(_kern_darwin, OID_AUTO, gpu_temp_c10, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_last_temp_c10, 0,
+    "latest GPU tsens1 temperature in tenths of degrees C");
 
 static int
 sysctl_gpu_memory SYSCTL_HANDLER_ARGS
@@ -4552,6 +4593,30 @@ static bool(*const steps[])(void) = {
 static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: adreno { } tsens; 0: none to read */
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
 #define TSENS_VALID             (1u << 21)
+
+static int32_t
+adreno_read_temp_c10(void)
+{
+	int32_t hottest = -2730;
+
+	if (!gpu_kept || tsens.phys == 0) {
+		return -2730;
+	}
+	need(&tsens);
+	for (unsigned i = 0; i < 2; i++) {
+		int32_t t = -2730;
+		for (unsigned again = 0; again < 16 && t == -2730; again++) {
+			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
+			if (status & TSENS_VALID) {
+				t = (int32_t)(status << 20) >> 20;
+			}
+		}
+		if (t > hottest) {
+			hottest = t;
+		}
+	}
+	return hottest;
+}
 
 void
 darwin_adreno_minute(void)
