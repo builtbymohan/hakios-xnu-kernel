@@ -611,6 +611,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
+	uint32_t        fPipeSaved2[13];
 	bool            fPipeScaled, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
@@ -1138,7 +1139,7 @@ IOMobileFramebuffer::flipStart(void)
 	 * frame drawn here goes into the firmware's buffer: while one of the window server's is on the panel, at once, or else
 	 * behind the panel's readout, as before flipping.
 	 */
-	unsigned scanSlots = (gScanout && fPipeRegs2 == NULL) ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+	unsigned scanSlots = gScanout ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError,
 	 * 205354-run.log -- the hypervisor maps the framebuffer alone. The other buffers are this kernel's memory, in one piece
@@ -1198,6 +1199,10 @@ IOMobileFramebuffer::flipStart(void)
 		for (unsigned i = 0; i < 13; i++) {
 			darwin_mmio_watch("the scanout pipe (saved)", fPipePhys + at[i]);
 			fPipeSaved[i] = fPipeRegs[at[i] / 4];
+			if (fPipeRegs2 != NULL) {
+				darwin_mmio_watch("the companion scanout pipe (saved)", fPipePhys2 + at[i]);
+				fPipeSaved2[i] = fPipeRegs2[at[i] / 4];
+			}
 			darwin_mmio_watch(NULL, 0);
 		}
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
@@ -1229,6 +1234,40 @@ IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * nam
  * extension asking for the whole source -- the scaler's switch last, as there. The registers are double-buffered: they
  * take with the address at the flush's refresh.
  */
+static inline void
+pipeWriteAt(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t value, const char * name)
+{
+	darwin_mmio_watch(name, phys + offset);
+	regs[offset / 4] = value;
+	darwin_mmio_watch(NULL, 0);
+}
+
+static void
+pipeScaleHalf(volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t srcH, uint32_t stride,
+    uint32_t dstW, uint32_t dstH, uint32_t stepX, uint32_t stepY, uint32_t op)
+{
+	for (uint32_t i = 0; i < 4; i++) {
+		pipeWriteAt(regs, phys, QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+	}
+	pipeWriteAt(regs, phys, QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
+	pipeWriteAt(regs, phys, QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
+	pipeWriteAt(regs, phys, QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
+	pipeWriteAt(regs, phys, QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
+	pipeWriteAt(regs, phys, QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
+	pipeWriteAt(regs, phys, QSEED_SRC_SIZE_Y_RGB_A, srcW | srcH << 16, "qseed source size");
+	pipeWriteAt(regs, phys, QSEED_SRC_SIZE_UV, srcW | srcH << 16, "qseed source size uv");
+	pipeWriteAt(regs, phys, QSEED_DST_SIZE, dstW | dstH << 16, "qseed destination size");
+	for (uint32_t c = 0; c < 3; c++) {
+		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
+		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
+		pipeWriteAt(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, srcH << 16 | srcW, "pixel extension request");
+	}
+	pipeWriteAt(regs, phys, SSPP_SRC_SIZE, srcH << 16 | srcW, "source size");
+	pipeWriteAt(regs, phys, SSPP_SRC_XY, srcX, "source xy");
+	pipeWriteAt(regs, phys, SSPP_SRC_YSTRIDE0, stride, "source stride");
+	pipeWriteAt(regs, phys, QSEED_OP_MODE, op, "qseed op mode");
+}
+
 void
 IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 {
@@ -1240,33 +1279,22 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
-	for (uint32_t i = 0; i < 4; i++) {
-		pipeWrite(QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+	if (fPipeRegs2 != NULL) {
+		const uint32_t leftSrcW = w / 2, rightSrcW = w - leftSrcW;
+		const uint32_t leftDstW = fPanelWidth / 2, rightDstW = fPanelWidth - leftDstW;
+
+		pipeScaleHalf(fPipeRegs, fPipePhys, 0, leftSrcW, h, stride, leftDstW, fPanelHeight, stepX, stepY, op);
+		pipeScaleHalf(fPipeRegs2, fPipePhys2, leftSrcW, rightSrcW, h, stride, rightDstW, fPanelHeight, stepX, stepY, op);
+	} else {
+		pipeScaleHalf(fPipeRegs, fPipePhys, 0, w, h, stride, fPanelWidth, fPanelHeight, stepX, stepY, op);
 	}
-	pipeWrite(QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
-	pipeWrite(QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
-	pipeWrite(QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
-	pipeWrite(QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
-	pipeWrite(QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
-	pipeWrite(QSEED_SRC_SIZE_Y_RGB_A, w | h << 16, "qseed source size");
-	pipeWrite(QSEED_SRC_SIZE_UV, w | h << 16, "qseed source size uv");
-	pipeWrite(QSEED_DST_SIZE, fPanelWidth | fPanelHeight << 16, "qseed destination size");
-	for (uint32_t c = 0; c < 3; c++) {
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 8, h << 16 | w, "pixel extension request");
-	}
-	pipeWrite(SSPP_SRC_SIZE, h << 16 | w, "source size");
-	pipeWrite(SSPP_SRC_XY, 0, "source xy");
-	pipeWrite(SSPP_SRC_YSTRIDE0, stride, "source stride");
-	pipeWrite(QSEED_OP_MODE, op, "qseed op mode");
 	fPipeScaled = true;
 	fScaledW = w;
 	fScaledH = h;
 	fScaledStride = stride;
 	if (fStatScanned == 0) {
-		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the pipe's "
-		    "scaler, phase steps %#x %#x\n", w, h, stride, stepX, stepY);
+		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by %s "
+		    "scaler, phase steps %#x %#x\n", w, h, stride, fPipeRegs2 != NULL ? "both split-LM pipes'" : "the pipe's", stepX, stepY);
 	}
 }
 
@@ -1284,6 +1312,15 @@ IOMobileFramebuffer::pipeUnscaled(void)
 		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), fPipeSaved[3 + i], "pixel extension");
 	}
 	pipeWrite(QSEED_OP_MODE, fPipeSaved[12], "qseed op mode");
+	if (fPipeRegs2 != NULL) {
+		pipeWriteAt(fPipeRegs2, fPipePhys2, SSPP_SRC_SIZE, fPipeSaved2[0], "source size 2");
+		pipeWriteAt(fPipeRegs2, fPipePhys2, SSPP_SRC_XY, fPipeSaved2[1], "source xy 2");
+		pipeWriteAt(fPipeRegs2, fPipePhys2, SSPP_SRC_YSTRIDE0, fPipeSaved2[2], "source stride 2");
+		for (uint32_t i = 0; i < 9; i++) {
+			pipeWriteAt(fPipeRegs2, fPipePhys2, SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), fPipeSaved2[3 + i], "pixel extension 2");
+		}
+		pipeWriteAt(fPipeRegs2, fPipePhys2, QSEED_OP_MODE, fPipeSaved2[12], "qseed op mode 2");
+	}
 	fPipeScaled = false;
 }
 

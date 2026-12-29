@@ -268,7 +268,7 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * makes its surfaces, there was no such piece any more (213452-run.log, 214528-run.log) -- the kernel's memory below 4 GB is
  * a window of some 190 MB, taken in pages by then.
  */
-#define SCANOUT_SLOTS   4
+#define SCANOUT_SLOTS   8
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
