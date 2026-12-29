@@ -4020,7 +4020,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		if (gpu_call_log) printf("GPUCALL {\"v\":1,\"ok\":false,\"cmd\":\"submit\",\"reason\":\"ib_count_too_large\",\"ibs\":%u}\n", count);
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
-	wanted = 56 + 4 * count;
+	wanted = 72 + 4 * count; /* head+tail cache maintenance below */
 
 	/*
 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
@@ -4059,7 +4059,12 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		ring_command(CP_EVENT_WRITE, 1);
 		ring(EVENT_INVALIDATE_DEPTH);   /* CCU_INVALIDATE_DEPTH (24) */
 		ring_command(CP_EVENT_WRITE, 1);
+		ring(49u);                      /* CACHE_CLEAN: invalidate7 discards dirty L2 unless cleaned first */
+		ring_command(0x12u, 0);         /* CP_WAIT_MEM_WRITES */
+		ring_command(CP_EVENT_WRITE, 1);
 		ring(51u);                      /* CACHE_INVALIDATE7 */
+		ring_register(0xab1fu, 0x01fffeffu); /* A7XX HLSQ_INVALIDATE_CMD all: state/IBO/bindless, cross-process surface reuse */
+		ring_command(CP_WAIT_FOR_IDLE, 0);
 	} else {
 		ring_command(CP_EVENT_WRITE, 1);
 		ring(EVENT_INVALIDATE_DEPTH);

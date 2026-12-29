@@ -390,6 +390,108 @@ gpuStopped(const char * why)
 	}
 }
 
+
+/*
+ * A surface's seed says "the pixels have changed" (MiniIOSurface.h), so a GPU write must move it when the
+ * submission that wrote them has COMPLETED, not when it is handed to the ring. Moved at submit, a reader that
+ * composites in between -- the window server sampling a widget surface WidgetRenderer has only just queued --
+ * records the new seed against the old (white placeholder) pixels and never looks again: the widget stays blank
+ * until a lock/unlock forces a full redraw, however long the finished picture sits in the surface. Queued here
+ * and applied by a 1 ms thread call (and on the submit path, whichever comes first), the seed moves only once
+ * the pixels are there, so the next frame that checks it recomposites the finished picture.
+ */
+#define GPU_SEED_PENDING 512
+static struct {
+	MiniIOSurface * surface;        /* held until the bump */
+	uint32_t        fence;
+} gGPUSeedPending[GPU_SEED_PENDING];
+static unsigned gGPUSeedCount;
+static thread_call_t gGPUSeedCall;
+static bool gGPUSeedArmed;
+
+/* with gGPULock held */
+static void
+gpuSeedApplyLocked(void)
+{
+	unsigned kept = 0;
+
+	for (unsigned i = 0; i < gGPUSeedCount; i++) {
+		if (darwin_gpu_done(gGPUSeedPending[i].fence)) {
+			gGPUSeedPending[i].surface->shared()->seed++;
+			gGPUSeedPending[i].surface->release();
+		} else {
+			gGPUSeedPending[kept++] = gGPUSeedPending[i];
+		}
+	}
+	gGPUSeedCount = kept;
+}
+
+static void
+gpuSeedTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
+{
+	bool again;
+
+	IOLockLock(gGPULock);
+	gGPUSeedArmed = false;
+	gpuSeedApplyLocked();
+	again = gGPUSeedCount != 0;
+	if (again) {
+		gGPUSeedArmed = true;
+	}
+	IOLockUnlock(gGPULock);
+	if (again) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(gGPUSeedCall, deadline);
+	}
+}
+
+/* with gGPULock held */
+static void
+gpuSeedQueueLocked(MiniIOSurface * surface, uint32_t fence)
+{
+	gpuSeedApplyLocked();
+	if (darwin_gpu_done(fence)) {
+		surface->shared()->seed++;      /* already complete: the pixels are there, move it now */
+		return;
+	}
+	/* Coalesce per surface: a scroll submits the same widget surface every frame, and one queue entry per
+	 * submission filled all 512 places and fell back to bumping at submit -- the exact white-widget race
+	 * above -- while the reader only ever needs the latest fence's bump. Keep the newest fence, one bump. */
+	for (unsigned i = 0; i < gGPUSeedCount; i++) {
+		if (gGPUSeedPending[i].surface == surface) {
+			if ((int32_t)(fence - gGPUSeedPending[i].fence) > 0) {
+				gGPUSeedPending[i].fence = fence;
+			}
+			return;
+		}
+	}
+	if (gGPUSeedCount == GPU_SEED_PENDING) {
+		/* full of distinct surfaces: bump the oldest queued (its work is the likeliest done) to make room,
+		 * rather than this one at submit, whose pixels are certainly not there yet */
+		gGPUSeedPending[0].surface->shared()->seed++;
+		gGPUSeedPending[0].surface->release();
+		gGPUSeedPending[0] = gGPUSeedPending[--gGPUSeedCount];
+	}
+	surface->retain();
+	gGPUSeedPending[gGPUSeedCount].surface = surface;
+	gGPUSeedPending[gGPUSeedCount].fence = fence;
+	gGPUSeedCount++;
+	if (!gGPUSeedArmed) {
+		uint64_t deadline;
+
+		if (gGPUSeedCall == NULL) {
+			gGPUSeedCall = thread_call_allocate(gpuSeedTick, NULL);
+		}
+		if (gGPUSeedCall != NULL) {
+			gGPUSeedArmed = true;
+			clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
+			thread_call_enter_delayed(gGPUSeedCall, deadline);
+		}
+	}
+}
+
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
@@ -2429,6 +2531,14 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+				/* A GPU write is a write: move the seed as a lock/unlock would, or readers checking it
+				   (shadow copies, CA layer reuse) keep the stale picture until a lock/unlock redraw --
+				   but when this submission completes, not now: moved now, a composite
+				   between submit and completion records the new seed against the old pixels.
+				   Not for a snapshot copy: bumping there would refresh it from the maker's memory. */
+				if (b->surface->drawn != request->fence && b->memory != b->surface->snapshot) {
+					gpuSeedQueueLocked(b->surface, request->fence);   /* at completion, not submit: see above */
+				}
 				b->surface->drawn = request->fence;
 			}
 		}

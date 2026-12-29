@@ -69,6 +69,7 @@ enum {
 	kFBMethodGetBlock               = 79,
 	kFBMethodSwapCancelAll          = 81,
 	kFBMethodGetProtectionOptions   = 82,
+	kFBMethodCaptureScreen          = 200, /* ours: screenshot tool, out scalars w,h,rowBytes, structure BGRA pixels */
 };
 
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
@@ -509,6 +510,9 @@ public:
 	 */
 	uint8_t *       fComposeBuffer;
 	IOBufferMemoryDescriptor * fComposeDescriptor;
+	uint8_t *       fCaptureBuffer;         /* screenshot snapshot: one displayed frame, copied at offset 0 */
+	IOBufferMemoryDescriptor * fCaptureDescriptor;
+	uint32_t        fCaptureWidth, fCaptureHeight;
 	bool            fComposing;
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
@@ -669,6 +673,8 @@ public:
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
+	IOReturn captureScreen(void * out, size_t cap, uint64_t offset, uint32_t * w, uint32_t * h, uint32_t * rowBytes, uint32_t * bytes);
+	const uint8_t * captureData(void) { return fCaptureBuffer; }
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,
@@ -1481,6 +1487,93 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
  * shown again -- the loader and the UEFI draw into that one (loader_return.c) */
+
+IOReturn
+IOMobileFramebuffer::captureScreen(void * out, size_t cap, uint64_t offset, uint32_t * w, uint32_t * h, uint32_t * rowBytes, uint32_t * bytes)
+{
+	if (offset == 0 || fCaptureBuffer == NULL) {
+		/* Snapshot the frame actually on the panel. The last frame shown sits in fPending /
+		   fPendingSurface until the next frame settles it into fFront / fFrontSurface, so on an
+		   idle screen fFront is the previous (often firmware/black) buffer: pending first. */
+		const uint8_t * src = NULL;
+		const char * source = "none";
+		uint32_t width = fPanelWidth, height = fPanelHeight, row = fRowBytes;
+		MiniIOSurface * surface = NULL;
+		IOLockLock(fLock);
+		if (fPendingSurface != NULL) { surface = fPendingSurface; source = "pendingSurface"; }
+		else if (fPending != FLIP_NONE && fPending < fFlipCount && fFlipVirt[fPending] != NULL) {
+			src = fFlipVirt[fPending]; source = "pendingBuffer";
+		} else if (fFrontSurface != NULL) { surface = fFrontSurface; source = "frontSurface"; }
+		else if (fFlipCount > 0 && fFront != FLIP_NONE && fFront < fFlipCount && fFlipVirt[fFront] != NULL) {
+			src = fFlipVirt[fFront]; source = "frontBuffer";
+		} else if (fComposeBuffer != NULL) { src = fComposeBuffer; source = "compose"; }
+		else if (fBackBuffer != NULL) { src = fBackBuffer; source = "back"; }
+		else { src = fBase; source = "base"; }
+		if (surface != NULL) {
+			if (surface->info.bytesPerElement != 4 || surface->info.planeCount != 0) {
+				IOLockUnlock(fLock);
+				return kIOReturnNotReady;
+			}
+			/* GPU may have written it past the CPU cache: wait, then clean+invalidate. */
+			MiniIOSurfaceDrawn(surface, 100);
+			src = surface->pixels();
+			width = surface->info.width;
+			height = surface->info.height;
+			row = surface->info.bytesPerRow;
+			if (src == NULL || !surface->holds(0, (uint64_t) row * height)) {
+				IOLockUnlock(fLock);
+				return kIOReturnBadArgument;
+			}
+		}
+		if (src == NULL || width == 0 || height == 0 || row < width * 4) {
+			IOLockUnlock(fLock);
+			return kIOReturnNotReady;
+		}
+		const uint64_t total = (uint64_t) width * 4 * height;
+		if (fCaptureBuffer == NULL || fCaptureWidth != width || fCaptureHeight != height) {
+			IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+			    kIODirectionInOut, (vm_size_t) total, 64);
+			if (memory == NULL) { IOLockUnlock(fLock); return kIOReturnNoMemory; }
+			if (fCaptureDescriptor != NULL) fCaptureDescriptor->release();
+			fCaptureDescriptor = memory;
+			fCaptureBuffer = (uint8_t *) memory->getBytesNoCopy();
+			fCaptureWidth = width;
+			fCaptureHeight = height;
+		}
+		/* Drop stale CPU cache lines so GPU/panel writes are read afresh (dc civac). */
+		for (uintptr_t line = (uintptr_t) src & ~(uintptr_t) 63;
+		     line < (uintptr_t) src + (size_t) row * height; line += 64) {
+			__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (uint32_t y = 0; y < height; y++) {
+			memcpy(fCaptureBuffer + (size_t) y * width * 4, src + (size_t) y * row, (size_t) width * 4);
+		}
+		uint64_t checksum = 1469598103934665603ULL;
+		uint64_t nonzero = 0;
+		for (uint64_t i = 0; i < total; i += 4096) {
+			checksum = (checksum ^ fCaptureBuffer[i]) * 1099511628211ULL;
+			nonzero += fCaptureBuffer[i] != 0;
+		}
+		const uint8_t * mid = fCaptureBuffer + ((size_t) height / 2 * width + width / 2) * 4;
+		IOLog("MiniIOMobileFramebuffer: capture snapshot source=%s sid=%u pending=%u front=%u flipCount=%u "
+		    "%ux%u row=%u first=%02x%02x%02x%02x mid=%02x%02x%02x%02x checksum=%llx nonzeroSample=%llu\n",
+		    source, surface != NULL ? surface->sid : 0, fPending, fFront, fFlipCount,
+		    width, height, row,
+		    fCaptureBuffer[0], fCaptureBuffer[1], fCaptureBuffer[2], fCaptureBuffer[3],
+		    mid[0], mid[1], mid[2], mid[3],
+		    (unsigned long long) checksum, (unsigned long long) nonzero);
+		IOLockUnlock(fLock);
+	}
+	*w = fCaptureWidth; *h = fCaptureHeight; *rowBytes = fCaptureWidth * 4;
+	const uint64_t total = (uint64_t) fCaptureWidth * 4 * fCaptureHeight;
+	if (offset >= total) { *bytes = 0; return kIOReturnSuccess; }
+	uint64_t want = total - offset; if (want > cap) want = cap;
+	*bytes = (uint32_t) want;
+	if (out != NULL) memcpy(out, fCaptureBuffer + offset, (size_t) want);
+	return kIOReturnSuccess;
+}
+
 void
 IOMobileFramebuffer::flipQuiesce(void)
 {
@@ -3298,6 +3391,31 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
+	case kFBMethodCaptureScreen: {
+		/* A big structure output arrives as a memory descriptor, not inline:
+		   writing args->structureOutput then goes nowhere the caller can see. */
+		uint32_t w = 0, h = 0, row = 0, bytes = 0;
+		if (args->scalarOutputCount < 4) return kIOReturnBadArgument;
+		uint64_t offset = args->scalarInputCount > 0 ? in[0] : 0;
+		IOMemoryDescriptor * desc = args->structureOutputDescriptor;
+		size_t cap = desc != NULL ? (size_t) desc->getLength() : args->structureOutputSize;
+		if (desc == NULL && args->structureOutput == NULL) return kIOReturnBadArgument;
+		IOReturn r = fOwner->captureScreen(desc != NULL ? NULL : args->structureOutput, cap, offset, &w, &h, &row, &bytes);
+		if (r == kIOReturnSuccess && desc != NULL && bytes > 0) {
+			r = desc->prepare();
+			if (r == kIOReturnSuccess) {
+				desc->writeBytes(0, fOwner->captureData() + offset, bytes);
+				desc->complete();
+				args->structureOutputDescriptorSize = bytes;
+			}
+		}
+		out[0] = w; out[1] = h; out[2] = row; out[3] = bytes;
+		args->scalarOutputCount = 4;
+		if (r == kIOReturnSuccess && desc == NULL) args->structureOutputSize = bytes;
+		IOLog("MiniIOMobileFramebuffer: capture chunk offset=%llu bytes=%u desc=%d r=%x\n",
+		    (unsigned long long) offset, bytes, desc != NULL, r);
+		return r;
+	}
 	default:
 		break;
 	}

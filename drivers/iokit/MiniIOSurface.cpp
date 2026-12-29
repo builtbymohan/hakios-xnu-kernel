@@ -1515,7 +1515,7 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	fTraps[kSurfaceTrapEventSignal].func = (IOTrap) & IOSurfaceRootUserClient::trapEventSignal;
 	fTraps[kSurfaceTrapRemoveCoreVideoBridgedValues].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBridgedValues;
 	fTraps[kSurfaceTrapRemoveBulkAttachments].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments;
-	fTraps[kSurfaceTrapSignalEvent].func = (IOTrap) & IOSurfaceRootUserClient::trapUnsupported;
+	fTraps[kSurfaceTrapSignalEvent].func = (IOTrap) & IOSurfaceRootUserClient::trapEventSignal;   /* same port+value as trap 7, newer name */
 	fTraps[kSurfaceTrapAppendTransaction].func = (IOTrap) & IOSurfaceRootUserClient::trapTransactions;
 	fTraps[kSurfaceTrapPruneTransactionList].func = (IOTrap) & IOSurfaceRootUserClient::trapTransactions;
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
@@ -2574,11 +2574,46 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		}
 		return kIOReturnSuccess;
 
+	case kSurfaceMethodSetTiled:                   /* in: surface, tiled */
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gSurfaceLock);
+		ref = findRef((uint32_t) args->scalarInput[0], false);
+		if (ref != NULL) {
+			ref->surface->shared()->tiled = args->scalarInput[1] != 0;
+		}
+		IOLockUnlock(gSurfaceLock);
+		return ref ? kIOReturnSuccess : kIOReturnNotFound;
+
+	case kSurfaceMethodSetTimestamp:               /* in: surface, timestamp */
+	case kSurfaceMethodSetIndexedTimestamp:        /* in: surface, index, timestamp */
+	case kSurfaceMethodDetachModeCode:             /* in: surface, code */
+		/* stored where the framework reads them back (minisurf_aux), not dropped: a compositor that
+		 * stamps a surface and reads the stamp to decide damage saw 0 forever and never redrew */
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gSurfaceLock);
+		ref = findRef((uint32_t) args->scalarInput[0], false);
+		if (ref != NULL) {
+			if (selector == kSurfaceMethodDetachModeCode) {
+				ref->surface->aux()->detachModeCode = args->scalarInput[1];
+			} else if (selector == kSurfaceMethodSetIndexedTimestamp && args->scalarInputCount >= 3 &&
+			    args->scalarInput[1] < 4) {
+				ref->surface->aux()->timestamps[args->scalarInput[1]] = args->scalarInput[2];
+			} else if (selector == kSurfaceMethodSetTimestamp) {
+				ref->surface->aux()->timestamps[0] = args->scalarInput[1];
+			}
+		}
+		IOLockUnlock(gSurfaceLock);
+		if (args->scalarOutputCount != 0) {
+			bzero(args->scalarOutput, args->scalarOutputCount * sizeof(args->scalarOutput[0]));
+		}
+		return ref ? kIOReturnSuccess : kIOReturnNotFound;
+
 	case kSurfaceMethodSetOwnership:
 	case kSurfaceMethodSetOwnershipIdentity:
-	case kSurfaceMethodSetTimestamp:
-	case kSurfaceMethodSetIndexedTimestamp:
-	case kSurfaceMethodDetachModeCode:
 	case kSurfaceMethodLog:
 		/* accounting and diagnostics: nothing depends on them here */
 		if (args->scalarOutputCount != 0) {
