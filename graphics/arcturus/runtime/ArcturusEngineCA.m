@@ -2342,6 +2342,7 @@ HM_REFUSES_OUT_LOUD
 	BOOL _pathKeepsOnZero;   /* path_blit: its colour times a coverage of 0 leaves the attachments as they were */
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	unsigned _colorWrites;   /* the colour attachments it writes (arcturus_engine_program_color_writes) */
+	char _blendDesc[192];
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device program:(arcturus_engine_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -2351,6 +2352,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)darwinPathKeepsOnZero;
 - (BOOL)darwinPathZeroes;
 - (unsigned)darwinColorWrites;
+- (const char *)darwinBlendDesc;
 - (void)darwinKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
 - (arcturus_engine_program *)darwinProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 - (void)darwinSpecSaid:(unsigned)why;
@@ -5269,6 +5271,12 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		return fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatBGRA8Unorm;
 	}
 	/* Render targets in Private storage (8-bit and HDR RGBA16Float) */
+	if (fmt == MTLPixelFormatRGBA16Float && hm_compress_rt_ok() && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) &&
+	    [descriptor storageMode] == MTLStorageModePrivate) {
+		static int linF16 = -1;
+		if (linF16 < 0) linF16 = access("/private/var/tmp/darwin-linear-f16", F_OK) == 0;
+		if (linF16) return NO;
+	}
 	return hm_compress_rt_ok() && usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) &&
 	       [descriptor storageMode] == MTLStorageModePrivate;
 }
@@ -8378,21 +8386,23 @@ hm_gmem_off(void)
 	 * without trapping the timer on every command buffer) */
 	{
 		static uint32_t polls;
-		static int fromFile = -1;
+		static uint64_t fromFile;
+		static int hasFile;
 		if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
 			FILE *f = fopen("/private/var/tmp/darwin-gmem-off", "r");
-			int v = -1;
+			unsigned long long v = 0;
+			int ok = 0;
 			if (f != NULL) {
-				if (fscanf(f, "%d", &v) != 1) v = -1;
+				if (fscanf(f, "%llu", &v) == 1) ok = 1;
 				fclose(f);
 			}
-			const int prev = __atomic_exchange_n(&fromFile, v, __ATOMIC_RELAXED);
-			if (v != prev && v >= 0) {
-				hm_print("metal_gmem_off=%d from /private/var/tmp/darwin-gmem-off\n", v);
+			const int prevOk = __atomic_exchange_n(&hasFile, ok, __ATOMIC_RELAXED);
+			const uint64_t prevV = __atomic_exchange_n(&fromFile, (uint64_t)v, __ATOMIC_RELAXED);
+			if (ok && (!prevOk || (uint64_t)v != prevV)) {
+				hm_print("metal_gmem_off=%llu from /private/var/tmp/darwin-gmem-off\n", v);
 			}
 		}
-		const int cur = __atomic_load_n(&fromFile, __ATOMIC_RELAXED);
-		if (cur >= 0) return (unsigned)cur;
+		if (__atomic_load_n(&hasFile, __ATOMIC_RELAXED)) return (unsigned)__atomic_load_n(&fromFile, __ATOMIC_RELAXED);
 	}
 	if (cycleCount == 0) {
 		return (unsigned)bits;
@@ -10785,6 +10795,22 @@ HM_REFUSES_OUT_LOUD
 	_program = program;
 	_darwinUniqueIdentifier = hm_next_resource_id();
 	_colorWrites = arcturus_engine_program_color_writes(program);
+	{
+		size_t pos = 0;
+		_blendDesc[0] = '\0';
+		for (unsigned bi = 0; bi < 4 && pos + 1 < sizeof(_blendDesc); bi++) {
+			MTLRenderPipelineColorAttachmentDescriptor *ca = [[descriptor colorAttachments] objectAtIndexedSubscript:bi];
+			if (ca == nil || (bi > 0 && [ca pixelFormat] == MTLPixelFormatInvalid)) continue;
+			int n = snprintf(_blendDesc + pos, sizeof(_blendDesc) - pos,
+					 "%sc%u(f%u,b%u,%u/%u,%u/%u,%u/%u,m%#x)",
+					 pos ? " " : "", bi, (unsigned)[ca pixelFormat], [ca isBlendingEnabled] ? 1u : 0u,
+					 (unsigned)[ca rgbBlendOperation], (unsigned)[ca alphaBlendOperation],
+					 (unsigned)[ca sourceRGBBlendFactor], (unsigned)[ca destinationRGBBlendFactor],
+					 (unsigned)[ca sourceAlphaBlendFactor], (unsigned)[ca destinationAlphaBlendFactor],
+					 (unsigned)[ca writeMask]);
+			if (n > 0) pos += (size_t)n < sizeof(_blendDesc) - pos ? (size_t)n : sizeof(_blendDesc) - pos - 1;
+		}
+	}
 	pthread_mutex_init(&_specLock, NULL);
 	hm_path_judge(descriptor, _colorWrites, &_pathRole, &_pathShift, &_pathKeepsOnZero, &_pathZeroes);
 	return self;
@@ -10795,6 +10821,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)darwinPathKeepsOnZero { return _pathKeepsOnZero; }
 - (BOOL)darwinPathZeroes { return _pathZeroes; }
 - (unsigned)darwinColorWrites { return _colorWrites; }
+- (const char *)darwinBlendDesc { return _blendDesc; }
 
 - (void)dealloc
 {
@@ -11172,6 +11199,14 @@ hm_prewarm_start(void)
 	static dispatch_once_t once;
 
 	if (_specBinding < 0) return _program;
+	{
+		static uint32_t nsPolls;
+		static int nsOn;
+		if ((__atomic_fetch_add(&nsPolls, 1, __ATOMIC_RELAXED) & 63u) == 0) {
+			nsOn = access("/private/var/tmp/darwin-nospec", F_OK) == 0;
+		}
+		if (nsOn) return _program;
+	}
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self darwinSpecSaid:1], _program;
 	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = arcturus_engine_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
@@ -12538,11 +12573,41 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	{
-		static uint32_t ldPolls, ldCount;
+		static uint32_t ldPolls, ldCount, gCount, gBinCount, allCount, allBinCount, gsPolls, gsMask, gsLog;
 		static int ldOn;
+		if ((__atomic_fetch_add(&gsPolls, 1, __ATOMIC_RELAXED) & 63u) == 0 && strcmp(getprogname(), "backboardd") == 0) {
+			uint32_t m = 0;
+			FILE *sf = fopen("/private/var/tmp/darwin-glass-skip", "r");
+			if (sf) {
+				unsigned long v = 0;
+				if (fscanf(sf, "%lu", &v) == 1) m = (uint32_t)v;
+				fclose(sf);
+			}
+			if (m != __atomic_exchange_n(&gsMask, m, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&gsLog, 0, __ATOMIC_RELAXED);
+			}
+		}
+		if (strcmp(getprogname(), "backboardd") == 0) {
+			uint32_t m = __atomic_load_n(&gsMask, __ATOMIC_RELAXED);
+			const char *pname = arcturus_engine_program_name(program);
+			if (m && pname) {
+				BOOL hit = ((m & 0x1u) && strstr(pname, "glass_background_all")) ||
+					   ((m & 0x2u) && strstr(pname, "glass_background_sdf_all")) ||
+					   ((m & 0x4u) && strstr(pname, "TdkfBvcmA3Xhf_Isrc")) ||
+					   ((m & 0x8u) && strstr(pname, "glass_background_cr")) ||
+					   ((m & 0x10u) && (strstr(pname, "TimgA2Xhfu_Iscd") || strstr(pname, "TimgA2Xhfu_Irsd")));
+				if (hit) {
+					uint32_t si = __atomic_fetch_add(&gsLog, 1, __ATOMIC_RELAXED);
+					if (si < 8) hm_print("glassskip[%u]: mask=%#x %s sc=%u,%u,%u,%u\n", si, m, pname,
+							     _hasScissor ? _scissor.x : 0u, _hasScissor ? _scissor.y : 0u,
+							     _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u);
+					return;
+				}
+			}
+		}
 		if ((__atomic_fetch_add(&ldPolls, 1, __ATOMIC_RELAXED) & 63u) == 0) {
 			int v = access("/private/var/tmp/darwin-log-draws", F_OK) == 0;
-			if (v && !ldOn) ldCount = 0;
+			if (v && !ldOn) { ldCount = 0; gCount = 0; gBinCount = 0; allCount = 0; allBinCount = 0; }
 			ldOn = v;
 		}
 		if (ldOn && ldCount < 300 && (strcmp(getprogname(), "backboardd") == 0 || strcmp(getprogname(), "WidgetRenderer_Default") == 0)) {
@@ -12558,6 +12623,156 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 				 _pass.load_action, _pass.store_action, moreMask, _fsHighestTexture,
 				 _hasScissor ? _scissor.x : 0u, _hasScissor ? _scissor.y : 0u,
 				 _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u);
+		}
+		if (ldOn && strcmp(getprogname(), "backboardd") == 0) {
+			const char *pname = arcturus_engine_program_name(program);
+			const BOOL isGlassAll = pname && (strstr(pname, "glass_background_all") || strstr(pname, "glass_background_sdf_all"));
+			const BOOL isGlassBg = pname && (isGlassAll || strstr(pname, "glass_background"));
+			const BOOL isFullGlass = isGlassBg && _pass.color0 && arcturus_engine_texture_width(_pass.color0) == 828 &&
+						 (!_hasScissor || _scissor.width >= 200);
+			const BOOL isInteresting = pname && (isGlassBg || strstr(pname, "glass") || strstr(pname, "blur") ||
+							     strstr(pname, "sdf") || strstr(pname, "VfxU10Xh") || strstr(pname, "backdrop"));
+			if (isInteresting) {
+				uint32_t gi = __atomic_fetch_add(&gCount, 1, __ATOMIC_RELAXED);
+				uint32_t fi = isFullGlass ? __atomic_fetch_add(&allCount, 1, __ATOMIC_RELAXED) : 99u;
+				if (gi < 400 || fi < 6) {
+					unsigned moreMask = 0;
+					for (unsigned mi = 0; mi < 7; mi++) if (_pass.more[mi].texture) moreMask |= (1u << (mi + 1));
+					hm_print("glassdump[%u]: %s spec=%u n=%u idx=%u start=%u l=%u s=%u mrt=%#x cw=%#x blend=[%s] vp=%.0f,%.0f,%.0f,%.0f sc=%u,%u,%u,%u c0=%llx(%ux%u L%u f%u o%u) fsB=%u vsB=%u tex=%u\n",
+						 gi, pname,
+						 program != [_pipeline darwinProgram] ? 1u : 0u,
+						 (unsigned)count, indexBuffer != nil ? 1u : 0u, (unsigned)start,
+						 _pass.load_action, _pass.store_action, moreMask, [_pipeline darwinColorWrites], [_pipeline darwinBlendDesc],
+						 _hasViewport ? _viewport.x : 0.0, _hasViewport ? _viewport.y : 0.0,
+						 _hasViewport ? _viewport.width : 0.0, _hasViewport ? _viewport.height : 0.0,
+						 _hasScissor ? _scissor.x : 0u, _hasScissor ? _scissor.y : 0u,
+						 _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u,
+						 _pass.color0 ? (unsigned long long)arcturus_engine_texture_gpu_address(_pass.color0) : 0ull,
+						 _pass.color0 ? arcturus_engine_texture_width(_pass.color0) : 0u,
+						 _pass.color0 ? arcturus_engine_texture_height(_pass.color0) : 0u,
+						 _pass.color0_level,
+						 _pass.color0 ? arcturus_engine_texture_format(_pass.color0) : 0u,
+						 _pass.color0 ? arcturus_engine_texture_origin(_pass.color0) : 0u,
+						 _fsHighest, _vsHighest, _fsHighestTexture);
+					if (isFullGlass && fi < 6) {
+						BOOL dumpBin = access("/private/var/tmp/darwin-dump-glass", F_OK) == 0;
+						uint32_t dumpIdx = dumpBin ? __atomic_fetch_add(&allBinCount, 1, __ATOMIC_RELAXED) : 99u;
+						for (unsigned ti = 0; ti < _fsHighestTexture && ti < 12; ti++) {
+							arcturus_engine_texture *tx = _fsTexPtr[ti];
+							if (!tx) continue;
+							hm_print("glassdump:   t%u=%llx %ux%u fmt=%u lv=%u o=%u bpr=%llu alloc=%llu\n",
+								 ti, (unsigned long long)arcturus_engine_texture_gpu_address(tx),
+								 arcturus_engine_texture_width(tx), arcturus_engine_texture_height(tx),
+								 arcturus_engine_texture_format(tx), arcturus_engine_texture_levels(tx),
+								 arcturus_engine_texture_origin(tx),
+								 (unsigned long long)arcturus_engine_texture_bytes_per_row(tx),
+								 (unsigned long long)arcturus_engine_texture_allocated_bytes(tx));
+						}
+						if (dumpIdx < 6) {
+							ArcturusTexture *rt3 = _fsHighestTexture > 3 ? [_fsTextures[3] retain] : nil;
+							ArcturusTexture *rt4 = _fsHighestTexture > 4 ? [_fsTextures[4] retain] : nil;
+							ArcturusTexture *rc0 = dumpIdx < 2 ? [_colorTexture retain] : nil;
+							const BOOL isAll = isGlassAll;
+							[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+								(void)done;
+								const char *tagC = isAll ? "all" : "cr";
+								ArcturusTexture *objs[3] = { rt3, rt4, rc0 };
+								const char *names[3] = { "t3", "t4", "c0" };
+								for (int k = 0; k < 3; k++) {
+									ArcturusTexture *o = objs[k];
+									if (o == nil) continue;
+									arcturus_engine_texture *tx = [o darwinTexture];
+									if (tx == NULL) continue;
+									unsigned orig = arcturus_engine_texture_origin(tx);
+									uint32_t tw = arcturus_engine_texture_width(tx);
+									uint32_t th = arcturus_engine_texture_height(tx);
+									unsigned fmt = arcturus_engine_texture_format(tx);
+									unsigned lvls = arcturus_engine_texture_levels(tx);
+									uint64_t bpr = arcturus_engine_texture_bytes_per_row(tx);
+									uint64_t allocSz = arcturus_engine_texture_allocated_bytes(tx);
+									const uint8_t *px = (const uint8_t *)arcturus_engine_texture_contents(tx);
+									if (px == NULL || orig == 3 || allocSz == 0 || allocSz > (8u << 20)) {
+										hm_print("glassdump:   POST[%u] %s %s %ux%u f%u o%u px=%p alloc=%llu SKIP\n",
+											 dumpIdx, tagC, names[k], tw, th, fmt, orig, (const void *)px,
+											 (unsigned long long)allocSz);
+										continue;
+									}
+									char fpath[160];
+									snprintf(fpath, sizeof(fpath), "/private/var/tmp/gp_%u_%s_%s_%ux%u_f%u_o%u_l%u_p%llu_s%llu.bin",
+										 dumpIdx, tagC, names[k], tw, th, fmt, orig, lvls,
+										 (unsigned long long)bpr, (unsigned long long)allocSz);
+									FILE *fp = fopen(fpath, "wb");
+									size_t wr = 0;
+									if (fp) {
+										wr = fwrite(px, 1, (size_t)allocSz, fp);
+										fclose(fp);
+									}
+									hm_print("glassdump:   POST[%u] %s %s wrote %s (%zu/%llu)\n",
+										 dumpIdx, tagC, names[k], fpath, wr, (unsigned long long)allocSz);
+								}
+								[rt3 release];
+								[rt4 release];
+								[rc0 release];
+							}];
+						}
+						for (unsigned bi = 0; bi < _fsHighest && bi < 12; bi++) {
+							arcturus_engine_buffer *bf = _fsBufPtr[bi];
+							if (!bf) continue;
+							uint64_t len = arcturus_engine_buffer_length(bf);
+							uint64_t off = _fsOffsets[bi];
+							const uint8_t *base = (const uint8_t *)arcturus_engine_buffer_contents(bf);
+							if (!base || off >= len) continue;
+							uint64_t avail = len - off;
+							if (bi == 1) {
+								uint64_t want = strstr(pname, "sdf_all") ? 288 : 240;
+								uint64_t nwords = (avail < want ? avail : want) / 4;
+								const uint32_t *w = (const uint32_t *)(base + off);
+								for (uint64_t wi = 0; wi < nwords; wi += 8) {
+									uint32_t d[8] = {0};
+									for (uint64_t j = 0; j < 8 && wi + j < nwords; j++) d[j] = w[wi + j];
+									hm_print("glassdump:   b1+%llu: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+										 (unsigned long long)(wi * 4), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+								}
+							} else if (bi == 9) {
+								uint64_t nwords = (avail < 28 ? avail : 28) / 4;
+								const uint32_t *w = (const uint32_t *)(base + off);
+								uint32_t d[7] = {0};
+								for (uint64_t j = 0; j < 7 && j < nwords; j++) d[j] = w[j];
+								hm_print("glassdump:   b9(+%llu/%llu): %08x %08x %08x %08x %08x %08x %08x\n",
+									 (unsigned long long)off, (unsigned long long)len,
+									 d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
+							} else if (bi == 6 && avail >= 2) {
+								uint16_t h6 = 0;
+								memcpy(&h6, base + off, 2);
+								hm_print("glassdump:   b6(+%llu/%llu): %04x\n", (unsigned long long)off, (unsigned long long)len, h6);
+							} else if (bi < 4 && avail >= 32) {
+								const uint32_t *w = (const uint32_t *)(base + off);
+								hm_print("glassdump:   b%u(+%llu/%llu): %08x %08x %08x %08x %08x %08x %08x %08x\n",
+									 bi, (unsigned long long)off, (unsigned long long)len,
+									 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+							}
+						}
+						for (unsigned vbi = 0; vbi < _vsHighest && vbi < 4; vbi++) {
+							arcturus_engine_buffer *bf = _vsBufPtr[vbi];
+							if (!bf) continue;
+							uint64_t len = arcturus_engine_buffer_length(bf);
+							uint64_t off = _vsOffsets[vbi];
+							const uint8_t *base = (const uint8_t *)arcturus_engine_buffer_contents(bf);
+							if (!base || off >= len) continue;
+							uint64_t avail = len - off;
+							uint64_t nwords = (avail < 96 ? avail : 96) / 4;
+							const uint32_t *w = (const uint32_t *)(base + off);
+							for (uint64_t wi = 0; wi < nwords; wi += 8) {
+								uint32_t d[8] = {0};
+								for (uint64_t j = 0; j < 8 && wi + j < nwords; j++) d[j] = w[wi + j];
+								hm_print("glassdump:   vsb%u(+%llu/%llu)+%llu: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+									 vbi, (unsigned long long)off, (unsigned long long)len, (unsigned long long)(wi * 4),
+									 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	if (hm_trace_draw([_pipeline darwinProgram], arcturus_engine_program_name([_pipeline darwinProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
