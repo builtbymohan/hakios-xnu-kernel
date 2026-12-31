@@ -2521,10 +2521,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         refuse(why, stageName(*fs) + " writes a stencil reference: no stencil attachment is served");
         return nullptr;
     }
-    if (F.sampleMaskRegid != a6xx::kRegidNone || F.writesSmask) {
-        refuse(why, stageName(*fs) + " writes a sample mask: no multisampling is served");
-        return nullptr;
-    }
+    // (a stage writing a sample mask is served: the draw gives its register to SP_FS_OUTPUT_CNTL0 and sets
+    // RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK, render.cpp)
     // (a stage that runs once a sample is served: one that reads a multisample target, lowerFbRead, and the draw sets
     // PER_SAMP_MODE for it, render.cpp)
     // (a dual-source stage is served: the draw takes its second colour as the blend's second source, render.cpp)

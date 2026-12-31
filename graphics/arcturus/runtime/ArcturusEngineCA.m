@@ -3780,6 +3780,11 @@ hm_shared_cache_parent(const char *dir)
 				HM_ONCE("%s is given feature profile %ld (metal_profile=)\n", name, asked);
 			}
 		}
+		if (asked < 0 && name != NULL && strcmp(name, "com.apple.WebKit.GPU") == 0) {
+			/* ANGLE's DisplayMtl::getMaxSupportedESVersion() caps iOS below MTLGPUFamilyApple4 (1004) to ES 2.0,
+			 * which disables WebGL 2.0. Profile 5 is the lowest profile answering YES for 1004 (1001..1004, 3001..3002). */
+			asked = 5;
+		}
 	}
 	return asked >= 0 ? (NSUInteger)asked : 1;
 }
@@ -6336,12 +6341,19 @@ HM_REFUSES_OUT_LOUD
 
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
 
+static BOOL hm_tex_is_private(arcturus_engine_texture *t)
+{
+	if (arcturus_engine_texture_type(t) == MTLTextureType2DMultisample) return YES;
+	const unsigned fmt = arcturus_engine_texture_format(t);
+	return fmt == MTLPixelFormatDepth16Unorm || fmt == MTLPixelFormatDepth32Float || fmt == MTLPixelFormatDepth32Float_Stencil8;
+}
+
 - (id)device                                { return _device; }
-- (MTLStorageMode)storageMode               { return arcturus_engine_texture_type(_texture) == MTLTextureType2DMultisample ? MTLStorageModePrivate : MTLStorageModeShared; }
+- (MTLStorageMode)storageMode               { return hm_tex_is_private(_texture) ? MTLStorageModePrivate : MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions
 {
-	const MTLResourceOptions mode = arcturus_engine_texture_type(_texture) == MTLTextureType2DMultisample ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+	const MTLResourceOptions mode = hm_tex_is_private(_texture) ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
 	return mode | MTLResourceCPUCacheModeWriteCombined;
 }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
@@ -9845,7 +9857,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 }
 
 /* Texture copies are arcturus-engine's 2D engine (arcturus_engine_cb_blit: turnip's r2d copy, one pixel format, texel for
- * texel). One slice is what a texture here has; a region with depth other than 1 is refused by name. */
+ * texel). Multi-slice and 3D depth copies loop plane by plane using zero-copy 2D/1D slice views (ANGLE's WebGL2 path
+ * uploads 3D and 2D array textures this way). */
 - (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
 	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
        destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
@@ -9860,44 +9873,114 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	}
 	hm_shadow_blit(sourceTexture, (id<MTLCommandBuffer>)_commandBuffer, NO);
 	hm_shadow_blit(destinationTexture, (id<MTLCommandBuffer>)_commandBuffer, YES);
-	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
+	if (sourceSize.depth == 0) {
 		char why[160];
 
-		snprintf(why, sizeof(why), "a texture copy of slice %lu into slice %lu, depth %lu at z %lu: one slice and depth 1 are served",
-			 (unsigned long)sourceSlice, (unsigned long)destinationSlice, (unsigned long)sourceSize.depth, (unsigned long)sourceOrigin.z);
+		snprintf(why, sizeof(why), "a texture copy of slice %lu into slice %lu, depth 0 at z %lu: empty depth",
+			 (unsigned long)sourceSlice, (unsigned long)destinationSlice, (unsigned long)sourceOrigin.z);
 		hm_print("refused: %s\n", why);
 		arcturus_engine_cb_refuse(cb, why);
 		return;
 	}
-	if (arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
-				 (unsigned)sourceSize.height, to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
-				 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0) {
-		/* the buffer ends in error; what was asked, for telling a copy of a texture onto itself from two textures that
-		 * share their memory */
-		hm_print("refused: a texture copy: %s (%s texture %p, level %lu, %lux%lu at (%lu, %lu), into %p level %lu at (%lu, %lu))\n",
-			 arcturus_engine_error(), sourceTexture == destinationTexture ? "one" : "two", (void *)sourceTexture,
-			 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
-			 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
-			 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
+	const unsigned fromType = arcturus_engine_texture_type(from);
+	const unsigned toType = arcturus_engine_texture_type(to);
+	const unsigned fromFmt = arcturus_engine_texture_format(from);
+	const unsigned toFmt = arcturus_engine_texture_format(to);
+	const BOOL from3D = fromType == MTLTextureType3D;
+	const BOOL to3D = toType == MTLTextureType3D;
+	const BOOL fastSingle = sourceSlice == 0 && destinationSlice == 0 && sourceOrigin.z == 0 && destinationOrigin.z == 0 &&
+				sourceSize.depth == 1 && !from3D && !to3D;
+	if (fastSingle) {
+		if (arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
+					 (unsigned)sourceSize.height, to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+					 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0) {
+			/* the buffer ends in error; what was asked, for telling a copy of a texture onto itself from two textures that
+			 * share their memory */
+			hm_print("refused: a texture copy: %s (%s texture %p, level %lu, %lux%lu at (%lu, %lu), into %p level %lu at (%lu, %lu))\n",
+				 arcturus_engine_error(), sourceTexture == destinationTexture ? "one" : "two", (void *)sourceTexture,
+				 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+				 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
+				 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
+		}
+		return;
+	}
+	const BOOL fromLayered = hm_layered(fromType) || from3D;
+	const BOOL toLayered = hm_layered(toType) || to3D;
+	for (NSUInteger z = 0; z < sourceSize.depth; z++) {
+		const NSUInteger srcIdx = from3D ? (sourceOrigin.z + z) : sourceSlice;
+		const NSUInteger dstIdx = to3D ? (destinationOrigin.z + z) : destinationSlice;
+		arcturus_engine_texture *srcView = NULL;
+		arcturus_engine_texture *dstView = NULL;
+		arcturus_engine_texture *srcUse = from;
+		arcturus_engine_texture *dstUse = to;
+		unsigned srcLvl = (unsigned)sourceLevel;
+		unsigned dstLvl = (unsigned)destinationLevel;
+
+		if (fromLayered) {
+			const unsigned vType = fromType == MTLTextureType1DArray ? MTLTextureType1D : MTLTextureType2D;
+			srcView = arcturus_engine_texture_new_view(from, fromFmt, vType, (unsigned)sourceLevel, 1, (unsigned)srcIdx, 1);
+			if (srcView == NULL) {
+				hm_print("refused: a texture copy source view (type %u, level %lu, slice %lu): %s\n", fromType,
+					 (unsigned long)sourceLevel, (unsigned long)srcIdx, arcturus_engine_error());
+				arcturus_engine_cb_refuse(cb, "a texture copy source slice view could not be made");
+				return;
+			}
+			srcUse = srcView;
+			srcLvl = 0;
+		} else if (srcIdx != 0) {
+			char why[160];
+			snprintf(why, sizeof(why), "a texture copy of slice %lu / z %lu of non-layered type %u", (unsigned long)sourceSlice,
+				 (unsigned long)(sourceOrigin.z + z), fromType);
+			hm_print("refused: %s\n", why);
+			arcturus_engine_cb_refuse(cb, why);
+			return;
+		}
+		if (toLayered) {
+			const unsigned vType = toType == MTLTextureType1DArray ? MTLTextureType1D : MTLTextureType2D;
+			dstView = arcturus_engine_texture_new_view(to, toFmt, vType, (unsigned)destinationLevel, 1, (unsigned)dstIdx, 1);
+			if (dstView == NULL) {
+				if (srcView != NULL) arcturus_engine_texture_free(srcView);
+				hm_print("refused: a texture copy destination view (type %u, level %lu, slice %lu): %s\n", toType,
+					 (unsigned long)destinationLevel, (unsigned long)dstIdx, arcturus_engine_error());
+				arcturus_engine_cb_refuse(cb, "a texture copy destination slice view could not be made");
+				return;
+			}
+			dstUse = dstView;
+			dstLvl = 0;
+		} else if (dstIdx != 0) {
+			if (srcView != NULL) arcturus_engine_texture_free(srcView);
+			char why[160];
+			snprintf(why, sizeof(why), "a texture copy into slice %lu / z %lu of non-layered type %u", (unsigned long)destinationSlice,
+				 (unsigned long)(destinationOrigin.z + z), toType);
+			hm_print("refused: %s\n", why);
+			arcturus_engine_cb_refuse(cb, why);
+			return;
+		}
+		int rc = arcturus_engine_cb_blit(cb, srcUse, srcLvl, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
+						 (unsigned)sourceSize.height, dstUse, dstLvl, (unsigned)destinationOrigin.x,
+						 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0);
+		if (srcView != NULL) arcturus_engine_texture_free(srcView);
+		if (dstView != NULL) arcturus_engine_texture_free(dstView);
+		if (rc != 0) {
+			hm_print("refused: a texture copy slice %lu->%lu: %s\n", (unsigned long)srcIdx, (unsigned long)dstIdx, arcturus_engine_error());
+			return;
+		}
 	}
 }
 
-/* levelCount levels from sourceLevel, each whole, into the same levels from destinationLevel */
+/* sliceCount slices and levelCount levels from sourceSlice/sourceLevel into destinationSlice/destinationLevel */
 - (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
 	      toTexture:(id)destinationTexture destinationSlice:(NSUInteger)destinationSlice
        destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount
 {
-	if (sliceCount != 1) {
-		arcturus_engine_cb_refuse([_commandBuffer darwinCommandBuffer], "a texture copy of several slices: one slice is served");
-		hm_print("refused: a texture copy of %lu slices: one slice is served\n", (unsigned long)sliceCount);
-		return;
-	}
-	for (NSUInteger l = 0; l < levelCount; l++) {
-		NSUInteger w = [sourceTexture width] >> (sourceLevel + l), h = [sourceTexture height] >> (sourceLevel + l);
+	for (NSUInteger s = 0; s < sliceCount; s++) {
+		for (NSUInteger l = 0; l < levelCount; l++) {
+			NSUInteger w = [sourceTexture width] >> (sourceLevel + l), h = [sourceTexture height] >> (sourceLevel + l);
 
-		[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel + l sourceOrigin:MTLOriginMake(0, 0, 0)
-			   sourceSize:MTLSizeMake(w ? w : 1, h ? h : 1, 1) toTexture:destinationTexture destinationSlice:destinationSlice
-		     destinationLevel:destinationLevel + l destinationOrigin:MTLOriginMake(0, 0, 0)];
+			[self copyFromTexture:sourceTexture sourceSlice:sourceSlice + s sourceLevel:sourceLevel + l sourceOrigin:MTLOriginMake(0, 0, 0)
+				   sourceSize:MTLSizeMake(w ? w : 1, h ? h : 1, 1) toTexture:destinationTexture destinationSlice:destinationSlice + s
+			     destinationLevel:destinationLevel + l destinationOrigin:MTLOriginMake(0, 0, 0)];
+		}
 	}
 }
 

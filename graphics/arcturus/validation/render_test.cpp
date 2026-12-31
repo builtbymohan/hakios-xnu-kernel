@@ -513,7 +513,15 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         refused(r, p, pass, d, "hand_fs writes a stencil reference: no stencil attachment is served");
         p = handProgram();
         p.fs.sampleMaskRegid = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs writes a sample mask: no multisampling is served");
+        {
+            using namespace a6xx;
+            Encoded sm(r, p, pass, d);
+            CHECK(sm.ok);
+            CHECK_EQ((sm.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__MASK) >>
+                         A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__SHIFT,
+                     uint32_t(regid(1, 0)));
+            CHECK(sm.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK);
+        }
         p = handProgram();
         p.fs.sampleMaskInRegid = regid(1, 0);
         refused(r, p, pass, d, "hand_fs reads the sample mask: not served");

@@ -1458,9 +1458,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.stencilRefRegid != kRegidNone || fs.writesStencilref) {
         return refuse(why, std::string(stageName(fs)) + " writes a stencil reference: no stencil attachment is served");
     }
-    if (fs.sampleMaskRegid != kRegidNone || fs.writesSmask) {
-        return refuse(why, std::string(stageName(fs)) + " writes a sample mask: no multisampling is served");
-    }
+    // (a stage that writes a sample mask, [[sample_mask]]: its register goes into SP_FS_OUTPUT_CNTL0 and
+    // RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK, with LATE_Z when depth/stencil can be written; ANGLE's Metal backend
+    // emits this for WebGL2 and multisampled WebGL1)
     // (the sample id is served -- a stage that runs once a sample reads which; the coverage mask is not)
     if (fs.sampleMaskInRegid != kRegidNone) {
         return refuse(why, std::string(stageName(fs)) + " reads the sample mask: not served");
@@ -2197,9 +2197,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if ((activeColorMask & (1u << i)) == 0) components &= ~(0xfu << (4 * i));
         }
         // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
-        // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
+        // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH; a sample mask written by the stage:
+        // its register and FRAG_WRITES_SAMPMASK, active even for single-sample targets since bit 0 discards the pixel)
         const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+        const bool fragSmask = fs.sampleMaskRegid != kRegidNone;
+        uint32_t out[3 + kMaxColorOutputs] = {components,
+                                              spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, fragSmask ? fs.sampleMaskRegid : kRegidNone, kRegidNone,
+                                                              dual),
                                               A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
         uint32_t outCount = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) {
@@ -2207,8 +2211,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             out[outCount++] = spFsOutputReg(regid, fs.colorHalf[i] != 0);
         }
         sFsOutputs.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, outCount);
-        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
-                                                   A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
+        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0,
+             {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (fragSmask ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK : 0u) |
+                  (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+              A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
     // 15. the rasterizer (tu6_emit_rast, tu_pipeline.cc:3120-3218; fd6_rasterizer.cc:22-140): GRAS_CL_CNTL with Metal's
     // [0, 1] depth (ZERO_GB_SCALE_Z) and VP_CLIP_CODE_IGNORE (0xc0, turnip's for Vulkan); GRAS_SU_CNTL the draw's cull
@@ -2283,8 +2289,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // and the Z mode (tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:5538-5583: LATE_Z with the test off or a kill
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
+        const bool fragKills = fs.hasKill || fs.sampleMaskRegid != kRegidNone;
         const a6xx_ztest_mode zmode = pass.depth == nullptr ? A6XX_EARLY_Z
-                                      : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+                                      : (!depthTest && !st.enabled) || (fragKills && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
         const uint32_t depthCntl = pass.depth == nullptr ? 0u
@@ -2304,7 +2311,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             uint32_t grasLrz = 0u;
             uint32_t rbLrz = 0u;
             if (dir != 0u && fs.depthRegid == kRegidNone) {
-                const bool lrzWrite = depthTest && draw.depth.write && !fs.hasKill && !stencilWrites;
+                const bool lrzWrite = depthTest && draw.depth.write && !fragKills && !stencilWrites;
                 grasLrz = A6XX_GRAS_LRZ_CNTL_ENABLE |
                           A6XX_GRAS_LRZ_CNTL_DIR(dir) |
                           A6XX_GRAS_LRZ_CNTL_Z_FUNC(adreno_compare_func(draw.depth.compare));

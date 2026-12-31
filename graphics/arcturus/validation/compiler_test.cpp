@@ -962,8 +962,7 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     expectRefusal(why, "the fragment stage tri_flat_fs writes a stencil reference: no stencil attachment is served");
     m = copyOf(fs);
     m->stage.sampleMaskRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a sample mask: no multisampling is served");
+    CHECK(link(vs, m) != nullptr);   // a stage writing a sample mask links: the draw emits SAMPMASK_REGID and FRAG_WRITES_SAMPMASK
     m = copyOf(fs);
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);

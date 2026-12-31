@@ -1314,7 +1314,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // gradient tables so, 256x3 and 128x6, and takes each layer as a 1D texture of its own)
     const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray ||
                          p.type() == TextureType::k1DArray;
-    const uint32_t parentSlices = layered ? p.depth() : 1;
+    // (a single plane of a 3D texture may be viewed as 2D for GPU 2D-engine slice copies: WebGL2's ANGLE uploads 3D
+    // textures by copying each depth plane into the destination 3D texture)
+    const bool sliceOf3d = p.type() == TextureType::k3D && type == TextureType::k2D && levels == 1 && slices == 1 && baseLevel == 0 && !p.info().depth;
+    const uint32_t parentSlices = (layered || sliceOf3d) ? p.depth() : 1;
     const std::string asked = "a view in pixel format " + n(uint32_t(format)) + ", type " + n(uint32_t(type)) + ", levels " + n(baseLevel) + "+" + n(levels) +
                               ", slices " + n(baseSlice) + "+" + n(slices) + " of a " + p.info().name + " texture of type " + n(uint32_t(p.type())) + " with " +
                               n(p.levels()) + " level(s) and " + n(parentSlices) + " slice(s)";
@@ -1377,7 +1380,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows
     // -- and one layer of a 1D array (or a level of a 1D texture) as a 1D texture, the same rows one high
     const bool oneRow = type == TextureType::k1D && (p.type() == TextureType::k1D || p.type() == TextureType::k1DArray);
-    if (((type == TextureType::k2D && p.type() != TextureType::k1DArray && (p.type() == TextureType::k2D || layered)) || oneRow) &&
+    if (((type == TextureType::k2D && p.type() != TextureType::k1DArray && (p.type() == TextureType::k2D || layered || sliceOf3d)) || oneRow) &&
         levels == 1 && slices == 1 && !p.info().depth) {
         const TextureLevel L = p.level(baseLevel);
         d.width = L.width;
