@@ -1405,6 +1405,8 @@ class IOSurfaceRootUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
 
+	IOSurfaceRootUserClient *       fNextClient;    /* gSurfaceClients list (under gSurfaceLock) */
+	bool                            fLinked;
 	task_t                          fTask;          /* held (initWithTask): a call may come after its program is gone */
 	bool                            fClosed;        /* clientClose(): no call is served after (set under gSurfaceLock) */
 	struct minisurf_client_ref *    fRefs;
@@ -1474,9 +1476,28 @@ public:
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface);
+	static void unlinkClient(IOSurfaceRootUserClient * target);
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
+
+static IOSurfaceRootUserClient * gSurfaceClients;
+
+void
+IOSurfaceRootUserClient::unlinkClient(IOSurfaceRootUserClient * target)
+{
+	IOSurfaceRootUserClient ** p = &gSurfaceClients;
+
+	while (*p != NULL) {
+		if (*p == target) {
+			*p = target->fNextClient;
+			target->fNextClient = NULL;
+			target->fLinked = false;
+			return;
+		}
+		p = &(*p)->fNextClient;
+	}
+}
 
 bool
 IOSurfaceRootUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
@@ -1521,6 +1542,15 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
 		fTraps[i].object = this;
 	}
+	if (gSurfaceLock != NULL) {
+		IOLockLock(gSurfaceLock);
+		if (!fLinked) {
+			fNextClient = gSurfaceClients;
+			gSurfaceClients = this;
+			fLinked = true;
+		}
+		IOLockUnlock(gSurfaceLock);
+	}
 	return true;
 }
 
@@ -1530,6 +1560,7 @@ IOSurfaceRootUserClient::clientClose(void)
 	/* (first: whoever else has the connection -- it was handed on -- is not served in the place of the program that is gone) */
 	IOLockLock(gSurfaceLock);
 	fClosed = true;
+	unlinkClient(this);
 	IOLockUnlock(gSurfaceLock);
 	forgetEventWaits();
 	IOLockLock(gSurfaceLock);
@@ -1546,14 +1577,17 @@ IOSurfaceRootUserClient::clientClose(void)
 void
 IOSurfaceRootUserClient::free(void)
 {
-	if (fRefs != NULL) {
-		if (gSurfaceLock != NULL) {
-			IOLockLock(gSurfaceLock);
+	if (gSurfaceLock != NULL) {
+		IOLockLock(gSurfaceLock);
+		unlinkClient(this);
+		if (fRefs != NULL) {
 			while (fRefCount != 0) {
 				dropRef(&fRefs[fRefCount - 1]);
 			}
-			IOLockUnlock(gSurfaceLock);
 		}
+		IOLockUnlock(gSurfaceLock);
+	}
+	if (fRefs != NULL) {
 		IODelete(fRefs, struct minisurf_client_ref, fRefCapacity);
 		fRefs = NULL;
 	}
@@ -2014,16 +2048,19 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	IOLockLock(gSurfaceLock);
 	ref = findRef(right->surface->sid, false);
 	known = ref != NULL;
-	{
-		/* chenfeng swipe-home: backboardd ogl push_surface assertion -- same surface returned as new view
-		 * through another user client of same process; remember pid+sid so repeats are known. */
-		static struct { int pid; uint32_t sid; } seen[512];
-		static unsigned seen_next;
-		int pid = proc_selfpid();
-		bool was_seen = false;
-		for (unsigned i = 0; i < 512; i++) if (seen[i].pid == pid && seen[i].sid == right->surface->sid) was_seen = true;
-		known = known || was_seen;
-		if (!was_seen) { seen[seen_next].pid = pid; seen[seen_next].sid = right->surface->sid; seen_next = (seen_next + 1) % 512; }
+	if (!known) {
+		/* A process with multiple IOSurfaceRootUserClient connections (e.g. backboardd on swipe-home):
+		 * treat the surface as known only while another live connection of the same task still holds
+		 * this exact MiniIOSurface object. Never cache stale (pid, sid) pairs after release/reuse. */
+		for (IOSurfaceRootUserClient * c = gSurfaceClients; c != NULL; c = c->fNextClient) {
+			if (c != this && c->fTask == fTask) {
+				struct minisurf_client_ref * other = c->findRef(right->surface->sid, false);
+				if (other != NULL && other->surface == right->surface) {
+					known = true;
+					break;
+				}
+			}
+		}
 	}
 	if (ref == NULL) {
 		ref = addRef(right->surface);

@@ -2134,7 +2134,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
                 if (isA7xx()) {
-                    w[1 + i] = (pf.src & 0x7fu) | ((pf.sampId & 0x7u) << 7) | ((pf.texId & 0x7u) << 10) |
+                    // Mesa 25.0.7 fd6_program.cc:961-984: on A7XX, samp_id/tex_id always go in
+                    // SP_FS_BINDLESS_PREFETCH_CMD[i] (0xa9a3 + i), even in the non-bindless case.
+                    w[1 + i] = (pf.src & 0x7fu) |
                                ((pf.dst & 0x3fu) << 13) | ((pf.wrmask & 0xfu) << 19) |
                                ((pf.half != 0 ? 1u : 0u) << 23) | ((uint32_t(pf.cmd) & 0xfu) << 26);
                 } else {
@@ -2142,6 +2144,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                 }
             }
             sFsInputs.registers(REG_A6XX_SP_FS_PREFETCH_CNTL, w, 1 + fs.numSamplerPrefetch);
+            if (isA7xx() && fs.numSamplerPrefetch > 0) {
+                uint32_t bp[kMaxSamplerPrefetch];
+                for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
+                    const SamplerPrefetch& pf = fs.prefetch[i];
+                    bp[i] = (pf.sampId & 0xffffu) | ((pf.texId & 0xffffu) << 16);
+                }
+                sFsInputs.registers(0x0000a9a3u, bp, fs.numSamplerPrefetch); // A6XX_SP_FS_BINDLESS_PREFETCH_CMD[0..n-1]
+            }
         }
         regs(sFsInputs, REG_A6XX_HLSQ_CONTROL_1_REG,
              {hlsqControl1Reg(), hlsqControl2Reg(fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid, ij[IJ_PERSP_CENTER_RHW]),

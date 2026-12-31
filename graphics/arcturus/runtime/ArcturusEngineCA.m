@@ -6337,9 +6337,13 @@ HM_REFUSES_OUT_LOUD
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
 
 - (id)device                                { return _device; }
-- (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
+- (MTLStorageMode)storageMode               { return arcturus_engine_texture_type(_texture) == MTLTextureType2DMultisample ? MTLStorageModePrivate : MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
-- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
+- (MTLResourceOptions)resourceOptions
+{
+	const MTLResourceOptions mode = arcturus_engine_texture_type(_texture) == MTLTextureType2DMultisample ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+	return mode | MTLResourceCPUCacheModeWriteCombined;
+}
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return _heap; }
 - (NSUInteger)heapOffset                    { return _heapOffset; }
@@ -6601,8 +6605,12 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_ycbcr != 0) {
 		[self darwinConvertYCbCr];
 	} else {
-		(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
-						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+		if (arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
+						    IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface)) != 0) {
+			HM_ONCE("darwinRefreshShadow: replace failed for %ux%u fmt=%u bpr=%zu: %s\n",
+				arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
+				arcturus_engine_texture_format(_texture), IOSurfaceGetBytesPerRow(_iosurface), arcturus_engine_error());
+		}
 		/* a copy something writes keeps what it took, for -darwinWriteBackShadow to tell its own drawing from */
 		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
 			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
@@ -6819,9 +6827,32 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	 * its refusal, with the numbers) */
 	if (arcturus_engine_texture_replace_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					       (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
-		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
-			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
-			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, arcturus_engine_error());
+		static uint32_t refCount;
+		const uint32_t rc = __atomic_fetch_add(&refCount, 1, __ATOMIC_RELAXED);
+		if (rc < 3) {
+			void *bt[8];
+			int bn = backtrace(bt, 8);
+			hm_print("refused[%u]: replaceRegion of %lux%lu at (%lu, %lu), bpr=%lu on tex %ux%u fmt=%u type=%u samp=%u(asked=%lu) usage=%#lx surf=%u: %s\n",
+				 rc, (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
+				 (unsigned long)region.origin.y, (unsigned long)bytesPerRow,
+				 arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
+				 arcturus_engine_texture_format(_texture), arcturus_engine_texture_type(_texture),
+				 arcturus_engine_texture_samples(_texture), (unsigned long)_askedSamples,
+				 (unsigned long)_usage, _iosurface ? IOSurfaceGetID(_iosurface) : 0u,
+				 arcturus_engine_error());
+			for (int bi = 0; bi < bn; bi++) {
+				Dl_info info;
+				if (dladdr(bt[bi], &info) && info.dli_sname) {
+					hm_print("  bt[%d]: %p %s+%#lx (%s)\n", bi, bt[bi], info.dli_sname,
+						 (unsigned long)((uintptr_t)bt[bi] - (uintptr_t)info.dli_saddr),
+						 info.dli_fname ? info.dli_fname : "?");
+				} else {
+					hm_print("  bt[%d]: %p\n", bi, bt[bi]);
+				}
+			}
+		} else if (rc == 3) {
+			hm_print("refused: further replaceRegion refusals suppressed\n");
+		}
 	}
 }
 
@@ -8259,6 +8290,8 @@ static BOOL
 hm_gmem_on(void)
 {
 	static int on = -1;
+	static uint32_t polls;
+	static int noGmemFile;
 
 	if (on < 0) {
 		char val[64] = "";
@@ -8268,7 +8301,13 @@ hm_gmem_on(void)
 			on = atoi(val) != 0;
 		}
 	}
-	return on != 0;
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+		const int v = access("/private/var/tmp/darwin-no-gmem", F_OK) == 0;
+		if (v != __atomic_exchange_n(&noGmemFile, v, __ATOMIC_RELAXED)) {
+			hm_print("darwin-no-gmem: GMEM=%s\n", v ? "OFF" : "ON");
+		}
+	}
+	return on != 0 && !__atomic_load_n(&noGmemFile, __ATOMIC_RELAXED);
 }
 
 /*
@@ -10965,7 +11004,7 @@ hm_fold_key(NSData *air, const arcturus_engine_constant *constants, unsigned cou
 /*
  * The file of a fold in DIR (the writable cache when NULL): named as a stage of this compiler's generation is, GEN-fold-KEY.stage, so
  * that it goes where the stages go -- bench-out.py's --stages keeps the generation's *.stage files in the seed, and
- * root26-darwin.sh puts the seed's *.stage into the next image. As "fold-KEY" it stayed in /private/var, which starts empty at every
+'s *.stage into the next image. As "fold-KEY" it stayed in /private/var, which starts empty at every
  * boot: every boot translated CoreAnimation's uber shaders again to find their folds, and the glass's (VfxXgh+A3Xghfc, 57024 words)
  * drew with its own program meanwhile -- 456 to 817 of its draws, a full-screen one 16 to 25 ms, a pass of 42 ms
  * (logs/113610-run.log, logs/124854-run.log). Boot-arg metal_fold_seed=0: the image's seed not looked in for one, as before.
@@ -12610,19 +12649,30 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			if (v && !ldOn) { ldCount = 0; gCount = 0; gBinCount = 0; allCount = 0; allBinCount = 0; }
 			ldOn = v;
 		}
-		if (ldOn && ldCount < 300 && (strcmp(getprogname(), "backboardd") == 0 || strcmp(getprogname(), "WidgetRenderer_Default") == 0)) {
+		if (ldOn && ldCount < 300 && (strcmp(getprogname(), "backboardd") == 0 || strcmp(getprogname(), "WidgetRenderer_Default") == 0 || strcmp(getprogname(), "com.apple.WebKit.GPU") == 0)) {
 			ldCount++;
 			unsigned moreMask = 0;
 			for (unsigned mi = 0; mi < 7; mi++) if (_pass.more[mi].texture) moreMask |= (1u << (mi + 1));
 			const char *pname = arcturus_engine_program_name(program);
-			hm_print("drawdump[%u]: %s p=%u n=%u c0=%u %ux%u l=%u s=%u mrt=%#x tex=%u sc=%u,%u,%u,%u\n",
+			char tbuf[160] = "";
+			size_t tpos = 0;
+			for (unsigned ti = 0; ti < _fsHighestTexture && ti < 4 && tpos < sizeof(tbuf) - 32; ti++) {
+				arcturus_engine_texture *tx = _fsTexPtr[ti];
+				if (!tx) continue;
+				tpos += (size_t)snprintf(tbuf + tpos, sizeof(tbuf) - tpos, " t%u=%ux%u/f%u/o%u", ti,
+							 arcturus_engine_texture_width(tx), arcturus_engine_texture_height(tx),
+							 arcturus_engine_texture_format(tx), arcturus_engine_texture_origin(tx));
+			}
+			hm_print("drawdump[%u]: %s p=%u n=%u c0=%u %ux%u/f%u l=%u s=%u mrt=%#x tex=%u sc=%u,%u,%u,%u%s\n",
 				 ldCount, pname ? pname : "?", (unsigned)primitive, (unsigned)count,
 				 _pass.color0 ? 1u : 0u,
 				 _pass.color0 ? arcturus_engine_texture_width(_pass.color0) : 0u,
 				 _pass.color0 ? arcturus_engine_texture_height(_pass.color0) : 0u,
+				 _pass.color0 ? arcturus_engine_texture_format(_pass.color0) : 0u,
 				 _pass.load_action, _pass.store_action, moreMask, _fsHighestTexture,
 				 _hasScissor ? _scissor.x : 0u, _hasScissor ? _scissor.y : 0u,
-				 _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u);
+				 _hasScissor ? _scissor.width : 0u, _hasScissor ? _scissor.height : 0u,
+				 tbuf);
 		}
 		if (ldOn && strcmp(getprogname(), "backboardd") == 0) {
 			const char *pname = arcturus_engine_program_name(program);
