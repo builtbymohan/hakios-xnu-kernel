@@ -3092,17 +3092,19 @@ chenfeng_eusb2_repeater_init(void)
 		tell("adsp: battmgr: eusb2-repeater ch %d write map failed\n", ch);
 		return;
 	}
-	/* Power-cycle / enable 0xfd46 bit 7 (EUSB2_RPTR_EN: 0=off/reset, 0x80=enabled). */
-	darwin_spmi_lock();
-	err = darwin_spmi_write(wch, 0x46, 0x00);
-	darwin_spmi_unlock();
-	sleep_ms(1);
-	if (err == NULL) {
+	/* Enable 0xfd46 bit 7 (EUSB2_RPTR_EN: 0=off/reset, 0x80=enabled) without resetting an already-enabled USB link. */
+	if (r46 != 0x80) {
 		darwin_spmi_lock();
-		err = darwin_spmi_write(wch, 0x46, 0x80);
+		err = darwin_spmi_write(wch, 0x46, 0x00);
 		darwin_spmi_unlock();
+		sleep_ms(1);
+		if (err == NULL) {
+			darwin_spmi_lock();
+			err = darwin_spmi_write(wch, 0x46, 0x80);
+			darwin_spmi_unlock();
+		}
+		sleep_ms(1);
 	}
-	sleep_ms(1);
 	/* Apply chenfeng qcom,param-override-seq (0x50..0x5b). */
 	for (uint8_t i = 0; i < sizeof(seq) && err == NULL; i++) {
 		darwin_spmi_lock();
@@ -3141,7 +3143,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t opt_auth = is_chenfeng ? 1 : 0;
 	uint32_t opt_tl = is_chenfeng ? 0 : ~0u;
 	uint32_t opt_icl = is_chenfeng ? 1600000 : 0;
-	uint32_t usb_phy_keep = 0, eusb2_rptr = is_chenfeng ? 1 : 0;
+	uint32_t usb_phy_keep = 1, eusb2_rptr = is_chenfeng ? 1 : 0;
 	uint32_t last_tl = ~0u;
 	bool prev_usb = false, auth_done = false, hot_throttle = false;
 	unsigned icl_tries = 0;

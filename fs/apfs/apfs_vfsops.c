@@ -1436,6 +1436,7 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_PATH_FROM_ID |
 		    (nocase ? 0 : VOL_CAP_FMT_CASE_SENSITIVE);
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
+		    VOL_CAP_INT_ATTRLIST |
 		    VOL_CAP_INT_ADVLOCK |
 		    VOL_CAP_INT_FLOCK |
 		    VOL_CAP_INT_EXTENDED_ATTR;
@@ -1454,10 +1455,39 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_HIDDEN_FILES |
 		    VOL_CAP_FMT_PATH_FROM_ID;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
+		    VOL_CAP_INT_ATTRLIST |
 		    VOL_CAP_INT_ADVLOCK |
 		    VOL_CAP_INT_FLOCK |
 		    VOL_CAP_INT_EXTENDED_ATTR;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
+	}
+	VFSATTR_RETURN(fsap, f_owner, 0);
+	VFSATTR_RETURN(fsap, f_fssubtype, 0);
+	VFSATTR_RETURN(fsap, f_signature, 0x4244);
+	VFSATTR_RETURN(fsap, f_carbon_fsid, 0);
+	if (VFSATTR_IS_ACTIVE(fsap, f_fsid)) {
+		fsap->f_fsid = vfs_statfs(mp)->f_fsid;
+		VFSATTR_SET_SUPPORTED(fsap, f_fsid);
+	}
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		attr->validattr.commonattr = ATTR_CMN_VALIDMASK;
+		attr->validattr.volattr = ATTR_VOL_VALIDMASK;
+		attr->validattr.dirattr = ATTR_DIR_VALIDMASK;
+		attr->validattr.fileattr = ATTR_FILE_VALIDMASK;
+		attr->validattr.forkattr = 0;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
+	if (VFSATTR_IS_ACTIVE(fsap, f_create_time) || VFSATTR_IS_ACTIVE(fsap, f_modify_time) ||
+	    VFSATTR_IS_ACTIVE(fsap, f_access_time) || VFSATTR_IS_ACTIVE(fsap, f_backup_time)) {
+		struct timespec z = { 0, 0 };
+
+		VFSATTR_RETURN(fsap, f_create_time, z);
+		VFSATTR_RETURN(fsap, f_modify_time, z);
+		VFSATTR_RETURN(fsap, f_access_time, z);
+		VFSATTR_RETURN(fsap, f_backup_time, z);
 	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
