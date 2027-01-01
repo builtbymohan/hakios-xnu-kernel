@@ -4651,19 +4651,35 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
 #define TSENS_VALID             (1u << 21)
 
+static void
+adreno_tsens_range(unsigned *first, unsigned *count)
+{
+	/* Verified from live chenfeng (cliffs/SM8635) DT: tsens1@c229000 sensors 8..11 are gpuss-0..3
+	 * (0xc228000 sensors 1..2 are cpuss-0..1, which falsely throttled the GPU to 255 MHz on CPU spikes). */
+	if (tsens.phys == 0x0c229000u) {
+		*first = 8u;
+		*count = 4u;
+	} else {
+		*first = 1u;
+		*count = 2u;
+	}
+}
+
 static int32_t
 adreno_read_temp_c10(void)
 {
 	int32_t hottest = -2730;
+	unsigned first = 1u, count = 2u;
 
 	if (!gpu_kept || tsens.phys == 0) {
 		return -2730;
 	}
+	adreno_tsens_range(&first, &count);
 	need(&tsens);
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		int32_t t = -2730;
 		for (unsigned again = 0; again < 16 && t == -2730; again++) {
-			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
+			uint32_t status = rd(tsens.base + TSENS_STATUS(first + i));
 			if (status & TSENS_VALID) {
 				t = (int32_t)(status << 20) >> 20;
 			}
@@ -4678,25 +4694,36 @@ adreno_read_temp_c10(void)
 void
 darwin_adreno_minute(void)
 {
-	int32_t tenths[2];
+	int32_t tenths[4];
+	unsigned first = 1u, count = 2u;
 
 	if (!gpu_kept || tsens.phys == 0) {
 		return;
 	}
+	adreno_tsens_range(&first, &count);
 	need(&tsens);
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		tenths[i] = -2730;
 		for (unsigned again = 0; again < 16 && tenths[i] == -2730; again++) {
-			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
+			uint32_t status = rd(tsens.base + TSENS_STATUS(first + i));
 
 			if (status & TSENS_VALID) {
 				tenths[i] = (int32_t)(status << 20) >> 20;
 			}
 		}
 	}
-	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
-	    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
-	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
+	if (count == 4) {
+		printf("adreno: the GPU's sensors read %d.%d, %d.%d, %d.%d and %d.%d degrees; its clock is set to %u MHz\n",
+		    tenths[0] / 10, tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10,
+		    tenths[1] / 10, tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10,
+		    tenths[2] / 10, tenths[2] % 10 < 0 ? -(tenths[2] % 10) : tenths[2] % 10,
+		    tenths[3] / 10, tenths[3] % 10 < 0 ? -(tenths[3] % 10) : tenths[3] % 10,
+		    core_khz / 1000);
+	} else {
+		printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
+		    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
+		    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
+	}
 }
 
 /* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
