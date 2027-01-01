@@ -3271,7 +3271,7 @@ ca_prof_start(void)
  * which redraws them from WidgetRenderer's snapshots, put them back (29.12, with metal_gmem=0 and =1 alike).
  */
 #define HM_POSTERS      "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,PhotosPosterProvider,ClockPosterExtension"
-#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,chronod,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,chronod,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator,InputUI,ScreenshotServicesService,assistivetouchd"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3302,14 +3302,17 @@ hm_listed(const char *list, const char *name)
 	return false;
 }
 
-/* Whether this process is a user-installed app bundle (excluding .appex extensions). */
+/* Whether this process is a system or user-installed app bundle (excluding .appex extensions). */
 static bool
 hm_owner_app(void)
 {
 	char path[1024];
 	uint32_t size = sizeof(path);
 
-	return _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL &&
+	return _NSGetExecutablePath(path, &size) == 0 &&
+	       (strstr(path, "/containers/Bundle/Application/") != NULL ||
+	        strncmp(path, "/Applications/", 14) == 0 ||
+	        strstr(path, "/Applications/") != NULL) &&
 	       strstr(path, ".appex/") == NULL;
 }
 

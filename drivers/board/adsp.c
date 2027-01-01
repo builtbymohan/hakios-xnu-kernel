@@ -214,6 +214,7 @@ option(const char *name)
 
 #define DARWIN_MMIO_EXACT
 #include "mmio.h"
+#include "spmi.h"
 
 struct block {
 	const char *name;
@@ -2777,29 +2778,56 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_OWNER           32778
 #define BATTMGR_REQUEST         1
 #define BATTMGR_NOTICE          2
+#define BATTMGR_NOTIFY_ENABLE   0x04
 #define BATTMGR_BATTERY_GET     0x30
+#define BATTMGR_BATTERY_SET     0x31
 #define BATTMGR_USB_GET         0x32
+#define BATTMGR_USB_SET         0x33
+#define BATTMGR_XM_GET          0x50
+#define BATTMGR_XM_SET          0x51
 #define BATT_STATUS             0               /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
 #define BATT_CURR_NOW           9
+#define BATT_CHG_CTRL_LIM       10              /* charge_control_limit (0..16; 0 = unrestricted) */
+#define BATT_CHG_CTRL_LIM_MAX   11              /* charge_control_limit_max */
 #define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
 #define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
-#define USB_VOLT_NOW            1               /* uV */
-#define USB_CURR_NOW            3               /* uA, what the port gives */
-#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
 #define USB_ONLINE              0
+#define USB_VOLT_NOW            1               /* uV */
+#define USB_VOLT_MAX            2               /* uV */
+#define USB_CURR_NOW            3               /* uA, what the port gives */
+#define USB_CURR_MAX            4               /* uA */
+#define USB_INPUT_CURR_LIMIT    5               /* uA */
+#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 SDP, 2 DCP, 3 CDP, 5 C, 6..8 PD */
+#define USB_ADAP_TYPE           7               /* qti_battery_charger USB_ADAP_TYPE / real_type */
+#define USB_REAL_TYPE           11              /* qti_battery_charger usb_real_type_show */
+#define XM_PROP_AUTHENTIC       4               /* batterysecret sets 1 to lift BattAuth-2000 limit */
+#define XM_PROP_THERMAL_TEMP    9               /* thermal_board_temp (decidegrees C) */
+#define XM_PROP_THERMAL_SCENE   10              /* thermal_scene */
+#define XM_PROP_PD_VERIFED      31              /* Xiaomi proprietary PD/PPS auth */
+#define XM_PROP_CP_MODE         35              /* charge pump mode */
+#define XM_PROP_INPUT_SUSPEND   53              /* input_suspend */
+#define XM_PROP_TYPEC_MODE      113             /* typec_mode */
+#define XM_PROP_MTBF_CURRENT    114             /* mtbf_current */
+#define XM_PROP_DP              255             /* D+ voltage */
+#define XM_PROP_DM              256             /* D- voltage */
 #define BATTMGR_SECONDS         10
 #include "plug_watch_core.h"         /* when a plug between two rounds calls for one at once */
 
 struct battmgr_message {
 	uint32_t owner, type, opcode;
-	uint32_t words[3];                      /* asked: battery, property, value; answered: property, value, result */
+	uint32_t words[3];                      /* GET asked: battery, property, 0; GET answered: property, value, result; SET answered: result (16 B) or p,v,r (24 B) */
+};
+
+struct battmgr_notify_message {
+	uint32_t owner, type, opcode;
+	uint32_t words[4];
 };
 
 static struct {
@@ -2832,9 +2860,9 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	battmgr.opcode = m.opcode;
-	battmgr.property = m.words[0];
-	battmgr.value = m.words[1];
-	battmgr.result = m.words[2];
+	battmgr.property = length >= sizeof(struct battmgr_message) ? m.words[0] : 0;
+	battmgr.value = length >= sizeof(struct battmgr_message) ? m.words[1] : 0;
+	battmgr.result = length >= sizeof(struct battmgr_message) ? m.words[2] : (length >= 16 ? m.words[0] : 0);
 	battmgr.length = length;
 	os_atomic_inc(&battmgr.answers, release);
 }
@@ -2864,12 +2892,69 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 				battmgr.last_result = battmgr.result;
 				return false;
 			}
+			battmgr.last_why = 0;
+			battmgr.last_result = 0;
 			*value = battmgr.value;
 			return true;
 		}
 		sleep_ms(1);
 	}
 	return false;
+}
+
+/* One property written (0x31 battery, 0x33 USB, 0x51 Xiaomi extension); accepts 16-byte or 24-byte ack. */
+static bool
+battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
+{
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	battmgr.last_send = glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q));
+	if (battmgr.last_send != 0) {
+		battmgr.last_why = 's';
+		return false;
+	}
+	battmgr.last_why = 't';
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.opcode != opcode || battmgr.length < 16) {
+				before = battmgr.answers;
+				battmgr.others++;
+				continue;
+			}
+			if (battmgr.length >= sizeof(struct battmgr_message) && battmgr.property != property) {
+				before = battmgr.answers;
+				battmgr.others++;
+				continue;
+			}
+			if (battmgr.result != 0) {
+				battmgr.last_why = 'r';
+				battmgr.last_result = battmgr.result;
+				return false;
+			}
+			battmgr.last_why = 0;
+			battmgr.last_result = 0;
+			return true;
+		}
+		sleep_ms(1);
+	}
+	return false;
+}
+
+/* Enable battery-manager notifications (qti_battery_charger.ko battery_chg_notify_enable). */
+static bool
+battmgr_notify_enable(void)
+{
+	struct battmgr_notify_message q = { BATTMGR_OWNER, BATTMGR_NOTICE, BATTMGR_NOTIFY_ENABLE, { 0, 0, 0, 0 } };
+	int err = glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q));
+
+	if (err != 0) {
+		tell("adsp: battmgr: notify enable send failed (%d)\n", err);
+		return false;
+	}
+	sleep_ms(200);
+	tell("adsp: battmgr: notify enable sent\n");
+	return true;
 }
 
 /* Some gauges report the charge counter in 1/100 uAh, unlike their full and design capacity fields
@@ -2882,14 +2967,210 @@ battmgr_charge_uah(uint32_t raw)
 }
 
 static void
+chenfeng_usb_phy_release(void)
+{
+	vm_offset_t gcc_va = ml_io_map(0x139000, 0x1000);
+	uint32_t cbcr;
+
+	if (gcc_va == 0) {
+		return;
+	}
+	cbcr = *(volatile uint32_t *)(gcc_va + 0x04);
+	if ((cbcr & 0x80000000u) != 0) {
+		tell("adsp: battmgr: usb3 master clk off (cbcr %#x), leaving eUSB2 untouched\n", cbcr);
+		return;
+	}
+	uint32_t ahb = *(volatile uint32_t *)(gcc_va + 0x8c);
+	vm_offset_t qs_va = ml_io_map(0xa6f8800, 0x100);
+	vm_offset_t phy_va = (ahb & 1u) != 0 ? ml_io_map(0x88e3000, 0x1000) : 0;
+	if (qs_va != 0) {
+		volatile uint32_t *qs10 = (volatile uint32_t *)(qs_va + 0x10);
+		uint32_t oqs = *qs10;
+		*qs10 = oqs & ~0x10100000u;
+		tell("adsp: battmgr: released QSCRATCH SW_VBUS (cbcr %#x ahb %#x qs %#x->%#x)\n", cbcr, ahb, oqs, *qs10);
+	}
+	if (phy_va != 0) {
+		volatile uint32_t *p50 = (volatile uint32_t *)(phy_va + 0x50);
+		volatile uint32_t *p54 = (volatile uint32_t *)(phy_va + 0x54);
+		volatile uint32_t *p64 = (volatile uint32_t *)(phy_va + 0x64);
+		volatile uint32_t *p94 = (volatile uint32_t *)(phy_va + 0x94);
+		uint32_t o50 = *p50, o54 = *p54, o64 = *p64, o94 = *p94;
+
+		/* Place eUSB2 PHY back in reset/power-down so D+/D- are free for ADSP BC1.2 / HVDCP_3 negotiation. */
+		*p54 = o54 | 0x4u;
+		*p50 = o50 | 0x2u;
+		*p64 = o64 | 0x8u;
+		*p94 = o94 | 0x2u;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		tell("adsp: battmgr: released eUSB2 (p50 %#x->%#x p54 %#x->%#x p64 %#x->%#x p94 %#x->%#x)\n",
+		    o50, *p50, o54, *p54, o64, *p64, o94, *p94);
+	}
+}
+
+static void
+chenfeng_vrm_enable(const char *name, uint32_t mv)
+{
+	const struct cmd_db_entry *e;
+	uint32_t addrs[3], vals[3];
+	const char *problem;
+
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	}
+	if (!darwin_cmd_db_valid(cmd_db)) {
+		tell("adsp: battmgr: cmd_db unavailable for %s\n", name);
+		return;
+	}
+	e = darwin_cmd_db_find(cmd_db, CMD_DB_SIZE, name, CMD_DB_VRM, NULL);
+	if (e == NULL || e->address == 0) {
+		tell("adsp: battmgr: RPMh has no VRM %s\n", name);
+		return;
+	}
+	need(&rsc);
+	addrs[0] = e->address + 0x0; vals[0] = mv;      /* VRM_VOLTAGE */
+	addrs[1] = e->address + 0x8; vals[1] = 7;       /* VRM_MODE: RPMH_REGULATOR_MODE_HPM */
+	addrs[2] = e->address + 0x4; vals[2] = 1;       /* VRM_ENABLE */
+	if (!leaving) darwin_rpmh_lock();
+	problem = darwin_rpmh_send_rsc(rsc.base, darwin_board()->rpmh.tcs_offset, addrs, vals, 3);
+	if (!leaving) darwin_rpmh_unlock();
+	tell("adsp: battmgr: VRM %s (%#x) = %u mV NPM ON: %s\n", name, e->address, mv, problem ? problem : "ok");
+}
+
+static struct {
+	int ch;
+	int writable;
+	uint8_t st_before, st_after, r46_before, r46_after;
+	bool ran;
+} rptr_state = { .ch = -1 };
+
+/* Initialize pm7550ba@7:eusb2-repeater@fd00 (0x7fd) per repeater-qti-pmic-eusb2.ko + chenfeng DT.
+ * Android logs show ADSP jumps to PartnerType=12 (HVDCP_3, 8.4V/1.6A) ~1.6s after repeater status:OK. */
+static void
+chenfeng_eusb2_repeater_init(void)
+{
+	static const uint8_t seq[12] = {
+		0x00, 0x0f, 0x02, 0x07, 0x00, 0x03, 0x03, 0x07, 0x02, 0x03, 0x03, 0x02
+	};
+	struct darwin_spmi arb;
+	bool ours = false;
+	int ch;
+	vm_offset_t obs, wch;
+	const char *err;
+	uint8_t st = 0, r46 = 0;
+
+	chenfeng_vrm_enable("ldob7", 1800);     /* vdd18-supply */
+	chenfeng_vrm_enable("ldob17", 3075);    /* vdd3-supply */
+	sleep_ms(2);
+	if (!darwin_spmi_map(&arb)) {
+		tell("adsp: battmgr: eusb2-repeater: SPMI map failed\n");
+		return;
+	}
+	ch = darwin_spmi_find(&arb, 0x7fd, &ours);
+	rptr_state.ch = ch;
+	rptr_state.writable = ours ? 1 : 0;
+	rptr_state.ran = true;
+	if (ch < 0) {
+		tell("adsp: battmgr: eusb2-repeater: 0x7fd not found in SPMI arbiter\n");
+		return;
+	}
+	obs = darwin_spmi_observer(&arb, (uint32_t)ch);
+	darwin_spmi_lock();
+	err = darwin_spmi_read(obs, 0x08, &st, 1);
+	if (err == NULL) {
+		err = darwin_spmi_read(obs, 0x46, &r46, 1);
+	}
+	darwin_spmi_unlock();
+	rptr_state.st_before = st;
+	rptr_state.r46_before = r46;
+	if (!ours) {
+		tell("adsp: battmgr: eusb2-repeater ch %d read-only (st %#x r46 %#x err %s)\n",
+		    ch, st, r46, err ? err : "-");
+		return;
+	}
+	wch = darwin_spmi_map_write(&arb, (uint32_t)ch);
+	if (wch == 0) {
+		tell("adsp: battmgr: eusb2-repeater ch %d write map failed\n", ch);
+		return;
+	}
+	/* Power-cycle / enable 0xfd46 bit 7 (EUSB2_RPTR_EN: 0=off/reset, 0x80=enabled). */
+	darwin_spmi_lock();
+	err = darwin_spmi_write(wch, 0x46, 0x00);
+	darwin_spmi_unlock();
+	sleep_ms(1);
+	if (err == NULL) {
+		darwin_spmi_lock();
+		err = darwin_spmi_write(wch, 0x46, 0x80);
+		darwin_spmi_unlock();
+	}
+	sleep_ms(1);
+	/* Apply chenfeng qcom,param-override-seq (0x50..0x5b). */
+	for (uint8_t i = 0; i < sizeof(seq) && err == NULL; i++) {
+		darwin_spmi_lock();
+		err = darwin_spmi_write(wch, (uint8_t)(0x50 + i), seq[i]);
+		darwin_spmi_unlock();
+	}
+	/* Poll 0xfd08 bit 7 for repeater status:OK. */
+	for (unsigned ms = 0; ms < 25 && err == NULL; ms++) {
+		darwin_spmi_lock();
+		err = darwin_spmi_read(obs, 0x08, &st, 1);
+		darwin_spmi_unlock();
+		if (err == NULL && (st & 0x80u) != 0) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	darwin_spmi_lock();
+	(void)darwin_spmi_read(obs, 0x46, &r46, 1);
+	darwin_spmi_unlock();
+	rptr_state.st_after = st;
+	rptr_state.r46_after = r46;
+	tell("adsp: battmgr: eusb2-repeater ch %d init %s (st %#x->%#x r46 %#x->%#x err %s)\n",
+	    ch, (err == NULL && (st & 0x80u)) ? "OK" : "NOT_OK",
+	    rptr_state.st_before, st, rptr_state.r46_before, r46, err ? err : "-");
+}
+
+static void
 battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct plug_watch watch;
 	uint32_t look_ms = PLUG_LOOK_MS_DEFAULT;
+	uint32_t mode = 1;
+	bool is_chenfeng = strcmp(darwin_board()->name, "chenfeng") == 0;
+	uint32_t curr_neg = is_chenfeng ? 1 : 0;
+	uint32_t opt_notify = is_chenfeng ? 1 : 0;
+	uint32_t opt_auth = is_chenfeng ? 1 : 0;
+	uint32_t opt_tl = is_chenfeng ? 0 : ~0u;
+	uint32_t opt_icl = is_chenfeng ? 1600000 : 0;
+	uint32_t usb_phy_keep = 0, eusb2_rptr = is_chenfeng ? 1 : 0;
+	uint32_t last_tl = ~0u;
+	bool prev_usb = false, auth_done = false, hot_throttle = false;
+	unsigned icl_tries = 0;
+	uint32_t last_usb_adap = ~0u, last_usb_real = ~0u, last_usb_icl = ~0u;
 
 	battmgr.runs = true;
 	/* boot-arg battmgr_plug=MS: the port looked at that often between rounds; 0: not at all (this part's head) */
 	PE_parse_boot_argn("battmgr_plug", &look_ms, sizeof(look_ms));
+	PE_parse_boot_argn("battmgr", &mode, sizeof(mode));
+	PE_parse_boot_argn("battmgr_curr_neg", &curr_neg, sizeof(curr_neg));
+	PE_parse_boot_argn("battmgr_notify", &opt_notify, sizeof(opt_notify));
+	PE_parse_boot_argn("battmgr_auth", &opt_auth, sizeof(opt_auth));
+	PE_parse_boot_argn("battmgr_tl", &opt_tl, sizeof(opt_tl));
+	PE_parse_boot_argn("battmgr_icl", &opt_icl, sizeof(opt_icl));
+	PE_parse_boot_argn("usb_phy_keep", &usb_phy_keep, sizeof(usb_phy_keep));
+	PE_parse_boot_argn("eusb2_rptr", &eusb2_rptr, sizeof(eusb2_rptr));
+	if (is_chenfeng && usb_phy_keep == 0) {
+		chenfeng_usb_phy_release();
+	}
+	if (is_chenfeng && eusb2_rptr != 0) {
+		chenfeng_eusb2_repeater_init();
+	}
+	if (opt_icl != 0) {
+		if (opt_icl < 500000) {
+			opt_icl = 500000;
+		} else if (opt_icl > 3000000) {
+			opt_icl = 3000000;
+		}
+	}
 	look_ms = plug_watch_look_ms(look_ms);
 	plug_watch_reset(&watch);
 	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 10) {
@@ -2901,28 +3182,55 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		battmgr.runs = false;
 		thread_terminate(current_thread());
 	}
-	{
+	if (opt_notify != 0) {
+		(void)battmgr_notify_enable();
+	}
+	if (mode == 2) {
 		/* boot-arg battmgr=2: every property once, for the log (which number is which on this phone's firmware) */
-		uint32_t mode = 1;
-
-		PE_parse_boot_argn("battmgr", &mode, sizeof(mode));
-		for (uint32_t p = 0; mode == 2 && p < 32; p++) {
+		static const uint32_t xm_props[] = {
+			XM_PROP_AUTHENTIC, XM_PROP_THERMAL_TEMP, XM_PROP_THERMAL_SCENE,
+			XM_PROP_PD_VERIFED, XM_PROP_CP_MODE, XM_PROP_INPUT_SUSPEND,
+			XM_PROP_TYPEC_MODE, XM_PROP_MTBF_CURRENT, XM_PROP_DP, XM_PROP_DM
+		};
+		for (uint32_t p = 0; p < 32; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_BATTERY_GET, p, &v);
 
 			tell("adsp: battmgr: battery property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
 		}
-		for (uint32_t p = 0; mode == 2 && p < 12; p++) {
+		for (uint32_t p = 0; p < 13; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
 
 			tell("adsp: battmgr: USB property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
+		}
+		for (unsigned i = 0; i < sizeof(xm_props) / sizeof(xm_props[0]); i++) {
+			uint32_t v = 0;
+			bool ok = battmgr_get(BATTMGR_XM_GET, xm_props[i], &v);
+
+			tell("adsp: battmgr: XM property %u: %s %u (%d)\n", xm_props[i], ok ? "" : "NO ANSWER", v, (int)v);
+		}
+	}
+	if (opt_auth != 0) {
+		uint32_t auth_val = 0;
+		bool got = battmgr_get(BATTMGR_XM_GET, XM_PROP_AUTHENTIC, &auth_val);
+		if (!got || auth_val != 1) {
+			bool ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_AUTHENTIC, 1);
+			tell("adsp: battmgr: XM_PROP_AUTHENTIC was %u (got=%d), set to 1: %s (why=%c send=%d res=%u)\n",
+			    auth_val, got, ok ? "ok" : "FAILED", battmgr.last_why, battmgr.last_send, battmgr.last_result);
+			auth_done = ok;
+		} else {
+			tell("adsp: battmgr: XM_PROP_AUTHENTIC already 1\n");
+			auth_done = true;
 		}
 	}
 	for (unsigned round = 0; battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct darwin_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		uint32_t usb_vmax = 0, usb_cmax = 0, usb_icl = 0, usb_adap = 0, usb_real = 0, chg_tl = 0, auth_now = 0;
+		uint32_t xm_dp = 0, xm_dm = 0, xm_typec = 0, xm_mtbf = 0;
+		bool have_tl = false, have_auth = false, usb_changed = false;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
@@ -2933,13 +3241,90 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
 		if (good) {
+			int32_t raw_curr = (int32_t)curr;
+			int32_t darwin_curr = curr_neg ? -raw_curr : raw_curr;
+			int32_t temp_h = (int32_t)temp;
+
+			if (usb && !prev_usb) {
+				auth_done = false;
+				icl_tries = 0;
+				last_usb_adap = last_usb_real = last_usb_icl = ~0u;
+			}
+			prev_usb = (usb != 0);
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			charge = battmgr_charge_uah(charge);
+			have_tl = battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &chg_tl);
+			if (opt_auth != 0 || round < 5 || round % 6 == 0) {
+				have_auth = battmgr_get(BATTMGR_XM_GET, XM_PROP_AUTHENTIC, &auth_now);
+			}
+			if (opt_auth != 0 && (!auth_done || (have_auth && auth_now != 1))) {
+				bool ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_AUTHENTIC, 1);
+				tell("adsp: battmgr: set XM_PROP_AUTHENTIC=1: %s (why=%c send=%d res=%u)\n",
+				    ok ? "ok" : "FAILED", battmgr.last_why ? battmgr.last_why : '-', battmgr.last_send, battmgr.last_result);
+				auth_done = ok;
+				if (ok) {
+					have_auth = battmgr_get(BATTMGR_XM_GET, XM_PROP_AUTHENTIC, &auth_now);
+				}
+			}
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_vmax);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_cmax);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
+				(void)battmgr_get(BATTMGR_XM_GET, XM_PROP_DP, &xm_dp);
+				(void)battmgr_get(BATTMGR_XM_GET, XM_PROP_DM, &xm_dm);
+				(void)battmgr_get(BATTMGR_XM_GET, XM_PROP_TYPEC_MODE, &xm_typec);
+				(void)battmgr_get(BATTMGR_XM_GET, XM_PROP_MTBF_CURRENT, &xm_mtbf);
+				/* Thermal guard for optional charge_control_limit / USB ICL writes. */
+				if (temp_h >= 4300) {
+					hot_throttle = true;
+				} else if (temp_h < 4100) {
+					hot_throttle = false;
+				}
+				if (opt_tl != ~0u && opt_tl <= 16) {
+					uint32_t want_tl = opt_tl;
+					if (temp_h >= 4600 && want_tl < 14) {
+						want_tl = 14;
+					} else if (hot_throttle && want_tl < 10) {
+						want_tl = 10;
+					}
+					if (want_tl != last_tl || (have_tl && chg_tl != want_tl && want_tl > chg_tl)) {
+						bool ok = battmgr_set(BATTMGR_BATTERY_SET, BATT_CHG_CTRL_LIM, want_tl);
+						tell("adsp: battmgr: set charge_control_limit=%u (temp=%d): %s (why=%c res=%u)\n",
+						    want_tl, temp_h, ok ? "ok" : "FAILED", battmgr.last_why ? battmgr.last_why : '-', battmgr.last_result);
+						if (ok) {
+							last_tl = want_tl;
+							have_tl = battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &chg_tl);
+						}
+					}
+				}
+				/* Wait until BC1.2 reports a non-zero adapter type before applying ICL; retry if chg_det overrides it. */
+				if (opt_icl != 0 && !hot_throttle && usb_adap != 0 && icl_tries < 3 && usb_icl < opt_icl) {
+					bool ok = battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, opt_icl);
+					uint32_t old_icl = usb_icl;
+					icl_tries++;
+					if (ok) {
+						(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+					}
+					tell("adsp: battmgr: set USB_ICL=%u (try %u, adap=%u real=%u, %u -> %u): %s (why=%c res=%u)\n",
+					    opt_icl, icl_tries, usb_adap, usb_real, old_icl, usb_icl, ok ? "ok" : "FAILED",
+					    battmgr.last_why ? battmgr.last_why : '-', battmgr.last_result);
+				}
+				if (usb_adap != last_usb_adap || usb_real != last_usb_real || usb_icl != last_usb_icl) {
+					usb_changed = true;
+					last_usb_adap = usb_adap;
+					last_usb_real = usb_real;
+					last_usb_icl = usb_icl;
+				}
+			} else {
+				last_tl = ~0u;
+				icl_tries = 0;
+				last_usb_adap = last_usb_real = last_usb_icl = ~0u;
 			}
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
@@ -2948,8 +3333,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
-			b.current_ua = (int32_t)curr;
-			b.temperature_hundredths = (int32_t)temp;
+			b.current_ua = darwin_curr;
+			b.temperature_hundredths = temp_h;
 			b.present = present != 0;
 			b.external = usb != 0;
 			b.status = (int32_t)status;
@@ -2962,11 +3347,16 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.usb_current_ua = (int32_t)usb_curr;
 			darwin_battery_report(&b);
 		}
-		if (round < 3 || round % 6 == 0 || !good) {
-			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
-			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u, %u uV, %u uA)\n",
-			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
-			    charge, usb, usb_type, usb_volt, usb_curr);
+		if (round < 5 || round % 6 == 0 || usb_changed || !good) {
+			int32_t show_curr = curr_neg ? -(int32_t)curr : (int32_t)curr;
+			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA (raw %d), temperature %d "
+			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u adap %u real %u, %u/%u uV, %u/%u uA icl %u, dp %u dm %u tc %u mtbf %u) tl %s%u auth %s%u rptr %d/%d:%#x->%#x/%#x->%#x\n",
+			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, show_curr, (int)curr, (int)temp,
+			    charge, usb, usb_type, usb_adap, usb_real, usb_volt, usb_vmax, usb_curr, usb_cmax, usb_icl,
+			    xm_dp, xm_dm, xm_typec, xm_mtbf,
+			    have_tl ? "" : "?", chg_tl, have_auth ? "" : "?", auth_now,
+			    rptr_state.ch, rptr_state.writable, rptr_state.st_before, rptr_state.st_after,
+			    rptr_state.r46_before, rptr_state.r46_after);
 			if (!good) {
 				/* (why: what the link was like at the last question, for the log) */
 				struct glink_channel *pmic = &glink.channel[CHANNEL_PMIC];

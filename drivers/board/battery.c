@@ -416,9 +416,13 @@ darwin_battery_report(const struct darwin_battery_state *b)
 	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
-	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+	/* Only report charging when external power is present, status says charging, and net current is not draining. */
+	if (told.external && told.status == 1 && told.current_ua < -20000) {
+		told.status = 3;                /* POWER_SUPPLY_STATUS_NOT_CHARGING */
+	}
+	battery_charging = told.external && told.status == 1;
 	battery_soc_estimated = 0;
-	battery_charger_action = b->status;
+	battery_charger_action = told.status;
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
 	}

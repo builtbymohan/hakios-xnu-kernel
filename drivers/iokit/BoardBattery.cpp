@@ -123,7 +123,8 @@ void
 DarwinBattery::report(const struct darwin_battery_state * b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
-	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
+	/* Only report charging when external power is present, status says charging, and net current is flowing in. */
+	bool charging = b->external && b->status == 1 && b->current_ua >= -20000;          /* POWER_SUPPLY_STATUS_CHARGING */
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	setBatteryInstalled(b->present != 0);
