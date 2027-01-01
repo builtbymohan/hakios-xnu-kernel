@@ -438,8 +438,16 @@ endpoint_program(const struct channel *ch)
 	if (!ch->to_ipa) {
 		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
 	} else {
-		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); the rest is basic */
-		ipa_wr(ENDP_INIT_MODE(ep), ch->command ? 3 | (uint32_t)lan_rx.endpoint << 4 : 0);
+		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); the rest is basic
+		 * (modem_ipa_tx_dma=1: route modem_tx straight to MODEM_AP_RX ep 21 on IPA v5.5) */
+		uint32_t tx_dma = 0;
+		if (ch->command) {
+			ipa_wr(ENDP_INIT_MODE(ep), 3 | (uint32_t)lan_rx.endpoint << 4);
+		} else if (ch == &modem_tx && ipa_v55 && PE_parse_boot_argn("modem_ipa_tx_dma", &tx_dma, sizeof(tx_dma)) && tx_dma != 0) {
+			ipa_wr(ENDP_INIT_MODE(ep), 3 | 21u << 4);
+		} else {
+			ipa_wr(ENDP_INIT_MODE(ep), 0);
+		}
 	}
 	if (!ch->to_ipa && ch->aggregate) {
 		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |

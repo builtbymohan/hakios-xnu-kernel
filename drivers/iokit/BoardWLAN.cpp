@@ -41,6 +41,7 @@
 #include <libkern/c++/OSNumber.h>
 
 extern "C" void DarwinWLANStart(const char * interface, const uint8_t * address);
+extern "C" void DarwinEthernetStart(const char * interface, const uint8_t * address);
 
 class IONetworkController : public IOService
 {
@@ -183,6 +184,70 @@ DarwinWLANStart(const char * interface, const uint8_t * address)
 		IOLog("DarwinWLAN: the service did not start\n");
 	} else {
 		wlan->release();
+	}
+	controller->release();
+}
+
+/*
+ * Non-Wi-Fi network interface (en1 cellular data through the IPA): publish an
+ * IOEthernetController + IONetworkInterface so SystemConfiguration and configd
+ * discover en1 automatically, create a DHCP service for it (after en0 Wi-Fi),
+ * and route traffic through en1 whenever Wi-Fi is off.
+ */
+void
+DarwinEthernetStart(const char * interface, const uint8_t * address)
+{
+	IOService * platform = IOService::getPlatform();
+	IOEthernetController * controller;
+	IONetworkInterface * iface;
+	OSData * mac;
+	OSNumber * number;
+	unsigned long long unit = 0;
+
+	if (platform == NULL || interface == NULL || address == NULL) {
+		return;
+	}
+	controller = OSTypeAlloc(IOEthernetController);
+	iface = OSTypeAlloc(IONetworkInterface);
+	if (controller == NULL || iface == NULL || !controller->init() || !iface->init()) {
+		OSSafeReleaseNULL(controller);
+		OSSafeReleaseNULL(iface);
+		return;
+	}
+	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+		controller->setProperty("IOMACAddress", mac);
+		mac->release();
+	}
+	controller->setProperty("IOBuiltin", false);
+	char cname[32];
+	snprintf(cname, sizeof(cname), "DarwinEth_%s", interface);
+	controller = (IOEthernetController *) publish(controller, platform, cname);
+	if (controller == NULL) {
+		iface->release();
+		return;
+	}
+	iface->setProperty("IOInterfaceName", interface);
+	iface->setProperty("BSD Name", interface);
+	iface->setProperty("IOInterfaceNamePrefix", "en");
+	if ((number = OSNumber::withNumber(6ULL, 32)) != NULL) {
+		iface->setProperty("IOInterfaceType", number);
+		number->release();
+	}
+	for (const char * digit = interface + 2; *digit >= '0' && *digit <= '9'; digit++) {
+		unit = unit * 10 + (unsigned long long) (*digit - '0');
+	}
+	if ((number = OSNumber::withNumber(unit, 32)) != NULL) {
+		iface->setProperty("IOInterfaceUnit", number);
+		number->release();
+	}
+	iface->setProperty("IOBuiltin", false);
+	iface->setProperty("IOPrimaryInterface", false);
+	char iname[32];
+	snprintf(iname, sizeof(iname), "DarwinNet_%s", interface);
+	if (publish(iface, controller, iname) == NULL) {
+		IOLog("DarwinEthernet: %s did not start\n", interface);
+	} else {
+		iface->release();
 	}
 	controller->release();
 }

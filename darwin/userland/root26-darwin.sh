@@ -296,6 +296,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /darwin/lib/libdarwin-sb.dylib SpringBoard
 /darwin/lib/libdarwin-statusbar.dylib @apps
 /darwin/lib/libdarwin-tweaks.dylib Preferences
+/darwin/lib/libdarwin-cellular.dylib SpringBoard Preferences
 /darwin/lib/libdarwin-app.dylib Sileo
 /darwin/lib/libdarwin-mad.dylib mobileactivationd
 /darwin/lib/libdarwin-setup.dylib Setup

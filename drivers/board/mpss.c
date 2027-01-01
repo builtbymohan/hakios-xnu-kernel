@@ -5792,7 +5792,19 @@ ipa_host_receive(__unused void *context, uint32_t node, uint32_t port, const voi
 		answer[at++] = (uint8_t)((1 + 4 * count) >> 8);
 		answer[at++] = (uint8_t)count;
 		for (unsigned r = 0; r < count; r++) {
-			memcpy(answer + at, list + 1 + r * 173 + 168, 4);   /* ip_type 4, filter_rule 150, action 4, valid 1, route index 4, valid 1, mux id 4 */
+			const uint8_t *ru = list + 1 + r * 173;
+			uint32_t ip_t = (uint32_t)(ru[0] | ru[1] << 8 | ru[2] << 16 | ru[3] << 24);
+			uint32_t act = (uint32_t)(ru[154] | ru[155] << 8 | ru[156] << 16 | ru[157] << 24);
+			uint32_t rt_v = ru[158];
+			uint32_t rt_i = (uint32_t)(ru[159] | ru[160] << 8 | ru[161] << 16 | ru[162] << 24);
+			uint32_t mx_v = ru[163];
+			uint32_t mx_i = (uint32_t)(ru[164] | ru[165] << 8 | ru[166] << 16 | ru[167] << 24);
+			uint32_t rid = (uint32_t)(ru[168] | ru[169] << 8 | ru[170] << 16 | ru[171] << 24);
+			if (r < 12) {
+				printf("mpss: ipa:   rule[%u]: ip=%u act=%u rt=%u(%u) mux=%u(%u) id=%#x\n",
+				    r, ip_t, act, rt_i, rt_v, mx_i, mx_v, rid);
+			}
+			memcpy(answer + at, ru + 168, 4);   /* ip_type 4, filter_rule 150, action 4, valid 1, route index 4, valid 1, mux id 4 */
 			at += 4;
 		}
 		answer[5] = (uint8_t)(at - 7);
@@ -6148,8 +6160,49 @@ static char cellular_operator_2[40];
 static char cellular_slots[48];
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+static int cellular_data_enabled = 1;           /* user toggle (Settings / Control Center) */
 static int cellular_data_slot = 1;              /* active data SIM slot: 1 or 2 (modem_data_slot=N) */
+static uint32_t saved_ip, saved_mask, saved_gw, saved_dns1, saved_dns2, saved_mtu;
 static uint32_t nas_polls, nas_changes, nas_sub2_changes;
+
+static int
+sysctl_cellular_data_enabled SYSCTL_HANDLER_ARGS
+{
+	int val = cellular_data_enabled, err;
+#pragma unused(oidp, arg1, arg2)
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	val = val ? 1 : 0;
+	if (val != cellular_data_enabled) {
+		cellular_data_enabled = val;
+		if (cellular_data && saved_ip != 0) {
+			darwin_cell_session(val != 0, saved_ip, saved_mask, saved_gw, saved_dns1, saved_dns2, saved_mtu);
+		}
+		tell("mpss: data: user toggled cellular_data_enabled = %d\n", val);
+	}
+	return 0;
+}
+
+static int
+sysctl_cellular_data_slot SYSCTL_HANDLER_ARGS
+{
+	int val = cellular_data_slot, err;
+#pragma unused(oidp, arg1, arg2)
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 1 && val != 2) {
+		return EINVAL;
+	}
+	if (val != cellular_data_slot) {
+		cellular_data_slot = val;
+		tell("mpss: data: user switched cellular_data_slot = %d\n", val);
+	}
+	return 0;
+}
 
 static int
 sysctl_cellular_ipa SYSCTL_HANDLER_ARGS
@@ -6191,8 +6244,10 @@ SYSCTL_INT(_kern_darwin, OID_AUTO, cellular_radio_2, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_STRING(_kern_darwin, OID_AUTO, cellular_operator_2, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator_2, 0, "slot 2 operator");
 SYSCTL_STRING(_kern_darwin, OID_AUTO, cellular_slots, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_slots, 0, "SIM slot states");
 SYSCTL_INT(_kern_darwin, OID_AUTO, cellular_data, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_data, 0, "1: the data session is up");
-SYSCTL_INT(_kern_darwin, OID_AUTO, cellular_data_slot, CTLFLAG_RW | CTLFLAG_LOCKED, &cellular_data_slot, 0,
-    "active cellular data SIM slot (1 or 2)");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, cellular_data_enabled, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_cellular_data_enabled, "I", "1: cellular data enabled (en1 up)");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, cellular_data_slot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_cellular_data_slot, "I", "active cellular data SIM slot (1 or 2)");
 SYSCTL_INT(_kern_darwin, OID_AUTO, cellular_mtu, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mtu, 0, "the data session's MTU");
 SYSCTL_STRING(_kern_darwin, OID_AUTO, cellular_ip, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_ip, 0, "the data session's IPv4 address");
 SYSCTL_STRING(_kern_darwin, OID_AUTO, cellular_gateway, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_gateway, 0, "its gateway");
@@ -6424,6 +6479,8 @@ static bool keep;                       /* (defined below: the DSP and the link 
 #define WDS_BIND_MUX_DATA_PORT  0x00a2
 #define WDS_BIND_SUBSCRIPTION   0x00af
 #define WDS_GET_BIND_SUBSCRIPTION 0x00b0
+#define WDS_GET_PROFILE_LIST    0x002a
+#define WDS_GET_PROFILE_SETTINGS 0x002b
 static volatile bool wds_sub_sent, wds_sub_done;
 #define WDS_SET_IP_FAMILY       0x004d
 #define QMI_WDA                 0x1a
@@ -6633,9 +6690,49 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		tell("mpss: wds: subscription bind to SIM %d: result %u, error %u\n", cellular_data_slot, result, error);
 		{
 			uint8_t gsub[7] = { 0, 0x48, 0, WDS_GET_BIND_SUBSCRIPTION & 0xff, WDS_GET_BIND_SUBSCRIPTION >> 8, 0, 0 };
+			uint8_t gprof[11] = { 0, 0x49, 0, WDS_GET_PROFILE_LIST & 0xff, WDS_GET_PROFILE_LIST >> 8, 4, 0, 0x10, 1, 0, 0 };
 			qrtr_send(wds_port, wds_node, wds_port_number, gsub, sizeof(gsub));
+			qrtr_send(wds_port, wds_node, wds_port_number, gprof, sizeof(gprof));
 		}
 		wds_advance();
+	} else if (m[0] == 2 && message == WDS_GET_PROFILE_LIST) {
+		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
+			unsigned count = v[0], at = 1;
+			tell("mpss: wds: PROFILE LIST (3GPP, SIM %d): %u profiles\n", cellular_data_slot, count);
+			for (unsigned i = 0; i < count && at + 3 <= size; i++) {
+				unsigned ptype = v[at], pidx = v[at + 1], nlen = v[at + 2];
+				char pname[48] = "";
+				if (at + 3 + nlen > size) break;
+				unsigned cpy = nlen < sizeof(pname) - 1 ? nlen : sizeof(pname) - 1;
+				for (unsigned j = 0; j < cpy; j++) {
+					uint8_t ch = v[at + 3 + j];
+					pname[j] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+				}
+				pname[cpy] = 0;
+				tell("mpss: wds:   profile[%u]: type=%u idx=%u name='%s'\n", i, ptype, pidx, pname);
+				if (i < 4) {
+					uint8_t gs[7 + 5] = { 0, (uint8_t)(0x50 + i), 0, WDS_GET_PROFILE_SETTINGS & 0xff, WDS_GET_PROFILE_SETTINGS >> 8, 5, 0,
+						0x01, 2, 0, (uint8_t)ptype, (uint8_t)pidx };
+					qrtr_send(wds_port, wds_node, wds_port_number, gs, sizeof(gs));
+				}
+				at += 3 + nlen;
+			}
+		} else {
+			tell("mpss: wds: PROFILE LIST: empty/error (len %u)\n", (unsigned)length);
+		}
+	} else if (m[0] == 2 && message == WDS_GET_PROFILE_SETTINGS) {
+		char apn[64] = "";
+		uint32_t pdp = ~0u;
+		if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size > 0) {
+			unsigned cpy = size < sizeof(apn) - 1 ? size : sizeof(apn) - 1;
+			memcpy(apn, v, cpy);
+			apn[cpy] = 0;
+		}
+		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 1) {
+			pdp = v[0];
+		}
+		tell("mpss: wds: PROFILE SETTINGS tx=%u: pdp=%u (0=v4,2=v6,3=v4v6) apn='%s'\n",
+		    (unsigned)(m[1] | m[2] << 8), pdp, apn);
 	} else if (m[0] == 2 && message == WDS_GET_BIND_SUBSCRIPTION) {
 		uint32_t result = ~0u, error = ~0u, sub = ~0u;
 		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
@@ -6700,7 +6797,9 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		}
 		tell("mpss: wds: THE DATA SESSION'S SETTINGS: address %s, gateway %s, netmask %s, DNS %s %s, MTU %u\n", a, g, mk, d1, d2, mtu);
 		if (ip != 0) {
-			darwin_cell_session(true, ip, mask, gw, dns1, dns2, mtu);   /* en1 (board/cell.c) */
+			saved_ip = ip; saved_mask = mask; saved_gw = gw;
+			saved_dns1 = dns1; saved_dns2 = dns2; saved_mtu = mtu;
+			darwin_cell_session(cellular_data_enabled != 0, ip, mask, gw, dns1, dns2, mtu);   /* en1 (board/cell.c) */
 		}
 	}
 }
