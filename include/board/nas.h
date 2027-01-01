@@ -33,11 +33,19 @@ struct darwin_nas_client {
 	uint32_t peer_node, peer_port;
 	uint16_t transaction;
 	uint32_t answers;       /* NAS frames received, changed or not */
+	int bind_sub;           /* 0: default/primary; 1: secondary (QMI_NAS_BIND_SUBSCRIPTION) */
+	bool bind_sent;
+	bool bind_done;
+	char last_bind[96];     /* hex of last 0x0045 response */
+	char last_sig[96];      /* hex of last 0x4f/0x51 frame */
+	char last_ss2[160];     /* hex of last 0x24 response (m[0]==2) */
+	char last_ss4[160];     /* hex of last 0x24 indication (m[0]==4) */
 	bool connected;
 };
 
 int darwin_nas_client_open(struct darwin_nas_client *client, const struct darwin_qrtr_ops *transport,
     void (*changed)(void *, const struct darwin_nas_state *), void *context);
+void darwin_nas_client_set_sub(struct darwin_nas_client *client, int sub);
 /* Get Serving System and Get Signal Info. Poll regularly until indications are configured. */
 int darwin_nas_client_poll(struct darwin_nas_client *client);
 void darwin_nas_client_close(struct darwin_nas_client *client);

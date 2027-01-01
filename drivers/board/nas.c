@@ -74,6 +74,9 @@ darwin_nas_apply(struct darwin_nas_state *state, const void *frame, size_t lengt
 			 */
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
+			if (!next.has_signal && value[4] > 0 && value[5] != 0) {
+				next.radio_interface = value[5];
+			}
 			serving = true;
 		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 && size >= (size_t)5 + value[4]) {
 			/*
@@ -81,22 +84,31 @@ darwin_nas_apply(struct darwin_nas_state *state, const void *frame, size_t lengt
 			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
 			 * ASCII a '?' (an escape would act on the console that shows it)
 			 */
+			uint16_t new_mcc = le16(value), new_mnc = le16(value + 2);
 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
 
-			next.mcc = le16(value);
-			next.mnc = le16(value + 2);
-			for (i = 0; i < n && value[5 + i] != 0; i++) {
-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+			next.mcc = new_mcc;
+			next.mnc = new_mnc;
+			if (n > 0) {
+				for (i = 0; i < n && value[5 + i] != 0; i++) {
+					next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+				}
+				next.operator_name[i] = 0;
+			} else if (new_mcc != state->mcc || new_mnc != state->mnc || next.operator_name[0] == 0) {
+				snprintf(next.operator_name, sizeof(next.operator_name), "%u-%u", new_mcc, new_mnc);
 			}
-			next.operator_name[i] = 0;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
-			level = (int16_t)le16(value); radio = 12; signal = true;
+			int16_t v = (int16_t)le16(value);
+			if (v >= -150 && v <= -30) { level = v; radio = 12; signal = true; }
 		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
-			level = (int16_t)le16(value + 2); radio = 8; signal = true;
+			int16_t v = (int16_t)le16(value + 2);
+			if (v >= -150 && v <= -30) { level = v; radio = 8; signal = true; }
 		} else if ((message == 0x4f || message == 0x51) && type == 0x13 && size >= 3 && !signal) {
-			level = (int8_t)value[0]; radio = 5; signal = true;
+			int16_t v = (int8_t)value[0];
+			if (v >= -150 && v <= -30) { level = v; radio = 5; signal = true; }
 		} else if ((message == 0x4f || message == 0x51) && type == 0x12 && size >= 1 && !signal) {
-			level = (int8_t)value[0]; radio = 4; signal = true;
+			int16_t v = (int8_t)value[0];
+			if (v >= -150 && v <= -30) { level = v; radio = 4; signal = true; }
 		}
 	}
 	if (data[0] == 2 && (!result_seen || !success)) return 0;
@@ -115,12 +127,68 @@ darwin_nas_apply(struct darwin_nas_state *state, const void *frame, size_t lengt
 }
 
 static void
+nas_send_bind_sub(struct darwin_nas_client *client)
+{
+	/* QMI_NAS_BIND_SUBSCRIPTION (0x0045), TLV 0x01: 1-byte subs_type (0=primary, 1=secondary) */
+	uint8_t req[7 + 4] = { 0, 0, 0, 0x45, 0x00, 4, 0, 0x01, 1, 0, (uint8_t)client->bind_sub };
+
+	if (client->port == NULL || !client->connected || client->bind_sub <= 0 || client->bind_sent) return;
+	client->transaction++;
+	if (client->transaction == 0) client->transaction++;
+	req[1] = (uint8_t)client->transaction;
+	req[2] = (uint8_t)(client->transaction >> 8);
+	client->bind_sent = true;
+	(void)client->transport->send(client->port, client->peer_node, client->peer_port, req, sizeof(req));
+}
+
+static void
+nas_hex(char *dst, size_t dstlen, const uint8_t *src, size_t len)
+{
+	size_t pos = 0;
+	for (size_t i = 0; i < len && i < 48 && pos + 4 < dstlen; i++) {
+		pos += (size_t)snprintf(dst + pos, dstlen - pos, "%s%02x", i ? " " : "", src[i]);
+	}
+	dst[pos] = 0;
+}
+
+static void
 nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	struct darwin_nas_client *client = context;
+	const uint8_t *m = data;
 
 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
 	client->answers++;
+	if (length >= 7) {
+		uint16_t msg = le16(m + 3);
+		if (msg == 0x0045) {
+			uint16_t res = 0xffff;
+			for (size_t at = 7; at + 3 <= length;) {
+				uint16_t sz = le16(m + at + 1);
+				if (m[at] == 2 && sz == 4 && at + 7 <= length) {
+					res = le16(m + at + 3);
+					break;
+				}
+				at += 3 + sz;
+			}
+			nas_hex(client->last_bind, sizeof(client->last_bind), m, length);
+			client->bind_done = (res == 0);
+			if (client->bind_done && client->port != NULL) (void)darwin_nas_client_poll(client);
+			return;
+		}
+		if (msg == 0x24) {
+			if (m[0] == 2) nas_hex(client->last_ss2, sizeof(client->last_ss2), m, length);
+			else if (m[0] == 4) nas_hex(client->last_ss4, sizeof(client->last_ss4), m, length);
+		}
+		if (msg == 0x4f || msg == 0x51) {
+			nas_hex(client->last_sig, sizeof(client->last_sig), m, length);
+		}
+	}
+	/* On SM8635 QMI_NAS, a secondary-bound client (bind_sub > 0) receives:
+	 * - 0x24 poll responses (m[0] == 2) for the PRIMARY subscription (firmware quirk);
+	 * - 0x24 indications (m[0] == 4) and 0x4f signal responses for the BOUND SECONDARY subscription.
+	 * Ignore primary-sub 0x24 poll responses so secondary state stays locked to SIM 2. */
+	if (client->bind_sub > 0 && (!client->bind_done || (length >= 7 && le16(m + 3) == 0x24 && m[0] == 2))) return;
 	if (darwin_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }
@@ -137,11 +205,27 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 		client->connected = true;
 		client->peer_node = node;
 		client->peer_port = port;
-		if (client->port != NULL) (void)darwin_nas_client_poll(client);
+		if (client->bind_sub > 0) {
+			nas_send_bind_sub(client);
+		} else if (client->port != NULL) {
+			(void)darwin_nas_client_poll(client);
+		}
 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
 		client->connected = false;
+		client->bind_sent = false;
+		client->bind_done = false;
 		client->state = (struct darwin_nas_state){0};
 		if (client->changed != NULL) client->changed(client->context, &client->state);
+	}
+}
+
+void
+darwin_nas_client_set_sub(struct darwin_nas_client *client, int sub)
+{
+	if (client == NULL) return;
+	client->bind_sub = sub;
+	if (client->connected && sub > 0 && !client->bind_sent) {
+		nas_send_bind_sub(client);
 	}
 }
 
@@ -149,10 +233,12 @@ int
 darwin_nas_client_open(struct darwin_nas_client *client, const struct darwin_qrtr_ops *transport,
     void (*changed)(void *, const struct darwin_nas_state *), void *context)
 {
-	int error;
+	int error, bind_sub;
 	if (client == NULL || transport == NULL || transport->open == NULL || transport->lookup == NULL ||
 	    transport->send == NULL || transport->close == NULL) return -1;
+	bind_sub = client->bind_sub;
 	*client = (struct darwin_nas_client){0};
+	client->bind_sub = bind_sub;
 	client->transport = transport;
 	client->changed = changed;
 	client->context = context;

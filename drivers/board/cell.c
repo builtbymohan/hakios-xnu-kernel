@@ -45,6 +45,23 @@ static struct {
 } cell_count;
 static bool cell_attached, cell_trace;
 
+#include <sys/sysctl.h>
+SYSCTL_DECL(_kern_darwin);
+static int
+sysctl_cellular_cell SYSCTL_HANDLER_ARGS
+{
+	char line[200];
+#pragma unused(oidp, arg1, arg2)
+	snprintf(line, sizeof(line), "up=%d att=%d tx=%llu rx=%llu arp=%llu dhcp=%llu drop_out=%llu drop_in=%llu not4=%llu",
+	    session.up ? 1 : 0, cell_attached ? 1 : 0,
+	    cell_count.to_modem, cell_count.from_modem,
+	    cell_count.arp, cell_count.dhcp,
+	    cell_count.dropped_out, cell_count.dropped_in, cell_count.not_ip4);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, cellular_cell, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_cellular_cell, "A", "cell.c en1 packet counters");
+
 static inline uint32_t
 get32(const uint8_t *p)
 {
