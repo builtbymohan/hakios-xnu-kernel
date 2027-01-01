@@ -3784,9 +3784,10 @@ hm_shared_cache_parent(const char *dir)
 			}
 		}
 		if (asked < 0 && name != NULL && strcmp(name, "com.apple.WebKit.GPU") == 0) {
-			/* ANGLE's DisplayMtl::getMaxSupportedESVersion() caps iOS below MTLGPUFamilyApple4 (1004) to ES 2.0,
-			 * which disables WebGL 2.0. Profile 5 is the lowest profile answering YES for 1004 (1001..1004, 3001..3002). */
-			asked = 5;
+			/* Keep profile 1 for WebKit.GPU too: profile 5 enabled CoreAnimation's Apple4 tile-shader blur
+			 * (com.apple.coreanimation.downsample_8_compute, imageblock input) and crashed WebKit.GPU with
+			 * coreanimation(13) code:10. ANGLE's WebGL 2.0 Apple4 (1004) query is answered below instead. */
+			asked = 1;
 		}
 	}
 	return asked >= 0 ? (NSUInteger)asked : 1;
@@ -4031,6 +4032,36 @@ hm_print_callers(const char *what)
 - (BOOL)isRemovable { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (BOOL)supportsBCTextureCompression { return NO; }
+/* Tile shaders require Apple-GPU tile memory (imageblocks), which Adreno sysmem rendering does not have.
+ * Answering YES to MTLGPUFamilyApple4 (1004) globally in com.apple.WebKit.GPU caused CoreAnimation to build
+ * com.apple.coreanimation.downsample_8_compute (imageblock input) and abort with coreanimation(13) code:10 on
+ * pages using CSS backdrop-filter/filter blur (e.g. devdrm.xyz, css-filter.html).
+ * ANGLE only needs Apple4 (1004) for WebGL 2.0, so com.apple.WebKit.GPU keeps featureProfile 1 and answers YES
+ * to 1004 only when the caller stack is inside ANGLE; CoreAnimation and all other callers see [super ...]. */
+- (BOOL)supportsTileShaders { const char *n = getprogname(); return (n && strcmp(n, "com.apple.WebKit.GPU") == 0) ? NO : [super supportsTileShaders]; }
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	const char *n = getprogname();
+	if (family == (MTLGPUFamily)1004 && n != NULL && strcmp(n, "com.apple.WebKit.GPU") == 0) {
+		void *frames[8];
+		int count = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+		for (int i = 1; i < count; i++) {
+			Dl_info info;
+			if (dladdr(frames[i], &info) != 0 && info.dli_fname != NULL) {
+				if (strstr(info.dli_fname, "ANGLE") != NULL) {
+					HM_ONCE("com.apple.WebKit.GPU: supportsFamily:1004 -> YES (caller %s)\n", info.dli_fname);
+					return YES;
+				}
+				if (strstr(info.dli_fname, "QuartzCore") != NULL) {
+					HM_ONCE("com.apple.WebKit.GPU: supportsFamily:1004 -> NO (caller %s)\n", info.dli_fname);
+					return NO;
+				}
+			}
+		}
+		HM_ONCE("com.apple.WebKit.GPU: supportsFamily:1004 -> super (no ANGLE caller)\n");
+	}
+	return [super supportsFamily:family];
+}
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier1; }
