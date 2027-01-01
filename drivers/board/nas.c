@@ -75,7 +75,7 @@ darwin_nas_apply(struct darwin_nas_state *state, const void *frame, size_t lengt
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
+		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 && size >= (size_t)5 + value[4]) {
 			/*
 			 * the current PLMN: MCC, MNC (16 bits each), the description's length and bytes. The name is the
 			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable

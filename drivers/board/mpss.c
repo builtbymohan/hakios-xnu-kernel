@@ -2908,7 +2908,7 @@ step_start(void)
 	}
 	if (mpss_dtb_memory != 0) {
 		uint64_t dsize = 0, bsize = 0, dans = ~0ull;
-		uint8_t down = 0, bown = 0;
+		uint64_t down = 0, bown = 0;
 		int32_t dr = -1;
 		const uint8_t *dmdt = image_file("modem_dtb.mdt", &dsize, &down);
 		const uint8_t *db01 = image_file("modem_dtb.b01", &bsize, &bown);
@@ -3026,7 +3026,7 @@ step_start(void)
 		/* Reload modem.mdt because Step 5 called image_forget(), then init+mem_setup modem(0x4). */
 		{
 			uint64_t msize = 0, mans = ~0ull;
-			uint8_t mown = 0;
+			uint64_t mown = 0;
 			int32_t mr = -1;
 			const uint8_t *mmdt = image_file("modem.mdt", &msize, &mown);
 			if (mmdt != NULL && msize <= PAGE_SIZE) {
@@ -4892,7 +4892,7 @@ struct tftp_transfer {
 	bool done, writing, borrowed;           /* borrowed: data is a tftp_files entry's, not to be freed */
 	uint8_t *written;                       /* a write: what has come, up to TFTP_WRITE_MAX */
 	uint32_t written_size, expected;
-	char name[96];
+	char name[160];
 };
 static struct tftp_transfer tftp_transfers[4];
 #define TFTP_IDLE_US            (10ull * 1000000)      /* a transfer the modem has said nothing on for this long is over */
@@ -4900,7 +4900,7 @@ static struct tftp_transfer tftp_transfers[4];
 /* What the modem writes, kept for the run (it reads some of it back); not on the storage. */
 #define TFTP_WRITE_MAX          (1u << 20)
 static struct {
-	char name[96];
+	char name[160];
 	uint8_t *data;
 	uint32_t size;
 } tftp_files[8];
@@ -5131,7 +5131,7 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	struct tftp_transfer *t = NULL;
 	uint32_t blksize = 512, wsize = 1, rsize = 0, seek = 0;
 	bool tsize = false, options = false;
-	char fwname[160], shown[sizeof(tftp_transfers[0].name)], given_up[sizeof(tftp_transfers[0].name)];
+	char fwname[200], shown[sizeof(tftp_transfers[0].name)], given_up[sizeof(tftp_transfers[0].name)];
 	uint64_t size = 0;
 	const uint8_t *file;
 	uint8_t oack[160];
@@ -6232,7 +6232,7 @@ dms_online(void)
 	if (dms_set_mode(DMS_ONLINE)) {
 		return true;
 	}
-	if (dms_error == 52 && dms_set_mode(1)) {
+	if ((dms_error == 52 || dms_error == 60) && dms_set_mode(1)) {
 		sleep_ms(2000);
 		return dms_set_mode(DMS_ONLINE);
 	}
