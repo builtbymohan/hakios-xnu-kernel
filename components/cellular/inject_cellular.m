@@ -1,11 +1,17 @@
 /*
- * libdarwin-cellular.dylib: Control Center Cellular Data button & Settings -> Cellular UI,
- * backed directly by the kernel's universal Qualcomm QMI sysctls (kern.darwin.cellular_*).
- * Zero hardcoded carriers or APNs: every operator, radio type, bar count, dBm, IP, and DNS
- * comes live from the modem.
+ * libdarwin-cellular.dylib: Control Center Cellular Data button & native Settings ->
+ * Cellular / Mobile Service integration, backed directly by the kernel's universal Qualcomm
+ * QMI sysctls (kern.darwin.cellular_*).
+ *
+ * Drives Apple's real PSUICellularController via PSSimStatusCache,
+ * PSUICellularPlanManagerCache, PSUICoreTelephonyDataCache,
+ * PSUICoreTelephonyRegistrationCache, and PSUICoreTelephonyCarrierBundleCache.
+ * Dual physical SIM only (eSIM disabled / hidden).
+ * Zero hardcoded carriers, phone numbers, or APNs.
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -18,7 +24,7 @@
 static void
 cell_log(const char *fmt, ...)
 {
-	char buf[256];
+	char buf[384];
 	va_list ap;
 	va_start(ap, fmt);
 	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -70,12 +76,35 @@ radio_label(int radio)
 	}
 }
 
-static NSString *
-bars_str(int bars)
+static int
+slot_present(int slot)
 {
-	if (bars < 0) bars = 0;
-	if (bars > 4) bars = 4;
-	return [NSString stringWithFormat:@"%d/4 bars", bars];
+	if (slot == 2) {
+		return sc_get_int("kern.darwin.cellular_up_2", 0) ||
+		       sc_get_int("kern.darwin.cellular_registered_2", 0);
+	}
+	return sc_get_int("kern.darwin.cellular_up", 0) ||
+	       sc_get_int("kern.darwin.cellular_registered", 0);
+}
+
+static NSString *
+slot_op_name(int slot)
+{
+	NSString *op = sc_get_str(slot == 2 ? "kern.darwin.cellular_operator_2" : "kern.darwin.cellular_operator");
+	if (op.length > 0) return op;
+	return slot == 2 ? @"Secondary" : @"Primary";
+}
+
+static int
+slot_radio(int slot)
+{
+	return sc_get_int(slot == 2 ? "kern.darwin.cellular_radio_2" : "kern.darwin.cellular_radio", 0);
+}
+
+static NSString *
+slot_default_label(int slot)
+{
+	return slot == 2 ? @"Secondary" : @"Primary";
 }
 
 static NSString *
@@ -93,19 +122,53 @@ static int
 active_radio(void)
 {
 	int slot = sc_get_int("kern.darwin.cellular_data_slot", 1);
-	int r = sc_get_int(slot == 2 ? "kern.darwin.cellular_radio_2" : "kern.darwin.cellular_radio", 0);
-	if (r == 0) {
-		r = sc_get_int(slot == 2 ? "kern.darwin.cellular_radio" : "kern.darwin.cellular_radio_2", 0);
-	}
+	int r = slot_radio(slot);
+	if (r == 0) r = slot_radio(slot == 2 ? 1 : 2);
 	return r;
 }
 
 static BOOL
 any_sim_up(void)
 {
-	return sc_get_int("kern.darwin.cellular_up", 0) || sc_get_int("kern.darwin.cellular_up_2", 0) ||
-	       sc_get_int("kern.darwin.cellular_registered", 0) || sc_get_int("kern.darwin.cellular_registered_2", 0);
+	return slot_present(1) || slot_present(2);
 }
+
+/* ---- MobileGestalt capability interpose for Settings.app (Preferences) ---- */
+extern bool MobileGestalt_get_cellularDataCapability(void);
+extern bool MobileGestalt_get_telephonyCapability(void);
+
+static bool
+our_cell_data_cap(void)
+{
+	const char *p = getprogname();
+	if (p && strcmp(p, "Preferences") == 0) {
+		static int logged;
+		if (!logged) { logged = 1; cell_log("MobileGestalt cellularDataCapability -> true"); }
+		return true;
+	}
+	return MobileGestalt_get_cellularDataCapability();
+}
+
+static bool
+our_telephony_cap(void)
+{
+	const char *p = getprogname();
+	if (p && strcmp(p, "Preferences") == 0) {
+		static int logged;
+		if (!logged) { logged = 1; cell_log("MobileGestalt telephonyCapability -> true"); }
+		return true;
+	}
+	return MobileGestalt_get_telephonyCapability();
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct {
+	const void *replacement;
+	const void *original;
+} mg_cell_interposers[] = {
+	{ (const void *)our_cell_data_cap, (const void *)MobileGestalt_get_cellularDataCapability },
+	{ (const void *)our_telephony_cap, (const void *)MobileGestalt_get_telephonyCapability },
+};
 
 /* ---- Control Center: CCUICellularDataModuleViewController (SpringBoard) ---- */
 
@@ -135,9 +198,7 @@ cc_is_demo(id self __unused, SEL _cmd __unused)
 static BOOL
 cc_multi_sub(id self __unused, SEL _cmd __unused)
 {
-	int s1 = sc_get_int("kern.darwin.cellular_up", 0) || sc_get_int("kern.darwin.cellular_registered", 0);
-	int s2 = sc_get_int("kern.darwin.cellular_up_2", 0) || sc_get_int("kern.darwin.cellular_registered_2", 0);
-	return s1 && s2;
+	return slot_present(1) && slot_present(2);
 }
 
 static id
@@ -199,6 +260,10 @@ cc_toggle_state(id self, SEL _cmd __unused)
 	if ([self respondsToSelector:upd]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(self, upd, YES);
 	}
+	SEL reb = sel_registerName("_rebuildContentMenuActions");
+	if ([self respondsToSelector:reb]) {
+		((void (*)(id, SEL))objc_msgSend)(self, reb);
+	}
 	return next != 0;
 }
 
@@ -213,6 +278,151 @@ static void
 cc_button_tapped(id self, SEL _cmd __unused, id btn __unused, id ev __unused)
 {
 	(void)cc_toggle_state(self, NULL);
+}
+
+static BOOL
+cc_yes(id self __unused, SEL _cmd __unused)
+{
+	return YES;
+}
+
+static void
+cc_select_slot(id self, int slot)
+{
+	int rc = sc_set_int("kern.darwin.cellular_data_slot", slot);
+	cell_log("Control Center switched active data SIM -> %d (rc=%d)", slot, rc);
+	SEL upd = sel_registerName("_updateStateAnimated:");
+	if ([self respondsToSelector:upd]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(self, upd, YES);
+	}
+	SEL reb = sel_registerName("_rebuildContentMenuActions");
+	if ([self respondsToSelector:reb]) {
+		((void (*)(id, SEL))objc_msgSend)(self, reb);
+	}
+}
+
+static NSString *
+sim_menu_subtitle(int slot)
+{
+	const char *sfx = (slot == 2) ? "_2" : "";
+	char key[64];
+	snprintf(key, sizeof(key), "kern.darwin.cellular_radio%s", sfx);
+	int r = sc_get_int(key, 0);
+	snprintf(key, sizeof(key), "kern.darwin.cellular_bars%s", sfx);
+	int bars = sc_get_int(key, 0);
+	snprintf(key, sizeof(key), "kern.darwin.cellular_dbm%s", sfx);
+	int dbm = sc_get_int(key, 0);
+	return [NSString stringWithFormat:@"%@ • %d/4 bars (%d dBm)", radio_label(r), bars, dbm];
+}
+
+static NSArray<UIAction *> *
+cc_build_actions(id self)
+{
+	NSMutableArray<UIAction *> *actions = [NSMutableArray array];
+	int curSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	int dataOn = sc_get_int("kern.darwin.cellular_data_enabled", 1) != 0;
+	__weak id wself = self;
+
+	for (int slot = 1; slot <= 2; slot++) {
+		if (!slot_present(slot)) continue;
+		NSString *op = sc_get_str(slot == 2 ? "kern.darwin.cellular_operator_2" : "kern.darwin.cellular_operator");
+		NSString *title = op.length ? [NSString stringWithFormat:@"SIM %d • %@", slot, op] : [NSString stringWithFormat:@"SIM %d", slot];
+		NSString *ident = [NSString stringWithFormat:@"darwin.sim%d", slot];
+		int target = slot;
+		UIAction *a = [UIAction actionWithTitle:title image:nil identifier:ident handler:^(__unused UIAction *act){
+			if (wself) cc_select_slot(wself, target);
+		}];
+		a.subtitle = sim_menu_subtitle(slot);
+		a.state = (curSlot == slot) ? UIMenuElementStateOn : UIMenuElementStateOff;
+		[actions addObject:a];
+	}
+	UIAction *tog = [UIAction actionWithTitle:dataOn ? @"Turn Off Cellular Data" : @"Turn On Cellular Data"
+	    image:nil identifier:@"darwin.toggle" handler:^(__unused UIAction *act){
+		if (wself) (void)cc_toggle_state(wself, NULL);
+	}];
+	tog.subtitle = dataOn ? [NSString stringWithFormat:@"Active: SIM %d", curSlot] : @"Off";
+	[actions addObject:tog];
+	return actions;
+}
+
+static id
+cc_content_menu_actions(id self, SEL _cmd __unused)
+{
+	cell_log("cc_content_menu_actions called");
+	return cc_build_actions(self);
+}
+
+static void
+cc_rebuild_menu_actions(id self, SEL _cmd __unused)
+{
+	cell_log("cc_rebuild_menu_actions called");
+	SEL setSel = sel_registerName("setContentMenuActions:");
+	if ([self respondsToSelector:setSel]) {
+		((void (*)(id, SEL, id))objc_msgSend)(self, setSel, cc_build_actions(self));
+	}
+}
+
+static id
+cc_make_menu_item(Class miCls, NSString *title, NSString *subtitle, NSString *ident, BOOL selected, BOOL (^handler)(void))
+{
+	SEL initSel = sel_registerName("initWithTitle:identifier:handler:");
+	id obj = [miCls alloc];
+	id item = ((id (*)(id, SEL, id, id, id))objc_msgSend)(obj, initSel, title, ident, handler);
+	if (!item) return nil;
+	if (subtitle.length > 0 && [item respondsToSelector:sel_registerName("setSubtitle:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setSubtitle:"), subtitle);
+	}
+	if ([item respondsToSelector:sel_registerName("setSelected:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setSelected:"), selected);
+	}
+	return item;
+}
+
+static id
+cc_context_menu_items(id self, SEL _cmd __unused)
+{
+	cell_log("cc_context_menu_items called");
+	Class miCls = objc_getClass("CCUIMenuModuleItem");
+	if (!miCls) return @[];
+	NSMutableArray *items = [NSMutableArray array];
+	int curSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	int dataOn = sc_get_int("kern.darwin.cellular_data_enabled", 1) != 0;
+	__weak id wself = self;
+
+	for (int slot = 1; slot <= 2; slot++) {
+		if (!slot_present(slot)) continue;
+		NSString *op = sc_get_str(slot == 2 ? "kern.darwin.cellular_operator_2" : "kern.darwin.cellular_operator");
+		NSString *title = op.length ? [NSString stringWithFormat:@"SIM %d • %@", slot, op] : [NSString stringWithFormat:@"SIM %d", slot];
+		NSString *ident = [NSString stringWithFormat:@"darwin.sim%d", slot];
+		int target = slot;
+		id item = cc_make_menu_item(miCls, title, sim_menu_subtitle(slot), ident, curSlot == slot, ^BOOL{
+			if (wself) cc_select_slot(wself, target);
+			return YES;
+		});
+		if (item) [items addObject:item];
+	}
+	id tog = cc_make_menu_item(miCls, dataOn ? @"Turn Off Cellular Data" : @"Turn On Cellular Data",
+	    dataOn ? [NSString stringWithFormat:@"Active: SIM %d", curSlot] : @"Off",
+	    @"darwin.toggle", dataOn, ^BOOL{
+		if (wself) (void)cc_toggle_state(wself, NULL);
+		return YES;
+	});
+	if (tog) [items addObject:tog];
+	return items;
+}
+
+static id
+cc_context_menu(id self, SEL _cmd __unused)
+{
+	cell_log("cc_context_menu called");
+	return [UIMenu menuWithTitle:@"Cellular Data" children:cc_build_actions(self)];
+}
+
+static void
+cc_should_present_menu(id self __unused, SEL _cmd __unused, id view __unused, void (^completion)(BOOL))
+{
+	cell_log("cc_should_present_menu called");
+	if (completion) completion(YES);
 }
 
 static void
@@ -255,6 +465,22 @@ try_hook_cc(void *ctx)
 			g_orig_cc_tap = (void (*)(id, SEL, id, id))method_getImplementation(m);
 			method_setImplementation(m, (IMP)cc_button_tapped);
 		}
+		if ((m = class_getInstanceMethod(cls, sel_registerName("contentMenuActions"))))
+			method_setImplementation(m, (IMP)cc_content_menu_actions);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("_rebuildContentMenuActions"))))
+			method_setImplementation(m, (IMP)cc_rebuild_menu_actions);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("_updateContentMenuActions"))))
+			method_setImplementation(m, (IMP)cc_rebuild_menu_actions);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("contextMenuItems"))))
+			method_setImplementation(m, (IMP)cc_context_menu_items);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("contextMenu"))))
+			method_setImplementation(m, (IMP)cc_context_menu);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("contextMenuShouldPresentForControlTemplateView:withCompletion:"))))
+			method_setImplementation(m, (IMP)cc_should_present_menu);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("providesTemplateViewContextMenuDelegateForExpandedConnectivityModule"))))
+			method_setImplementation(m, (IMP)cc_yes);
+		if ((m = class_getInstanceMethod(cls, sel_registerName("shouldBeginTransitionToExpandedContentModule"))))
+			method_setImplementation(m, (IMP)cc_yes);
 		g_cc_hooked = 1;
 		cell_log("hooked CCUICellularDataModuleViewController full (try=%d)", retry);
 		return;
@@ -265,237 +491,511 @@ try_hook_cc(void *ctx)
 	}
 }
 
-/* ---- Settings -> Cellular (PSUICellularController / PSSimStatusCache in Preferences) ---- */
+/* ---- Native Settings -> Cellular / Mobile Service (Preferences) ---- */
 
-static int g_pref_hooked;
-static id (*g_orig_psui_specifiers)(id, SEL);
-
-static id
-ps_spec_group(Class spCls, NSString *name)
+static NSString *
+slot_uuid_str(int slot)
 {
-	SEL sel = sel_registerName("groupSpecifierWithName:");
-	return ((id (*)(id, SEL, id))objc_msgSend)(spCls, sel, name);
+	return slot == 2 ? @"00000000-0000-4000-8000-000000000002"
+	                 : @"00000000-0000-4000-8000-000000000001";
+}
+
+static NSString *
+slot_label_id(int slot)
+{
+	return slot == 2 ? @"darwin.sim.2" : @"darwin.sim.1";
 }
 
 static id
-ps_spec_switch(Class spCls, NSString *name, id target, SEL setter, SEL getter)
+make_sub_ctx(int slot)
 {
-	SEL sel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-	/* PSSwitchCell = 6 */
-	return ((id (*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(
-	    spCls, sel, name, target, setter, getter, Nil, 6, Nil);
+	Class ctxCls = objc_getClass("CTXPCServiceSubscriptionContext");
+	if (!ctxCls) return nil;
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:slot_uuid_str(slot)];
+	id ctx = ((id (*)(id, SEL, id, long))objc_msgSend)([ctxCls alloc], sel_registerName("initWithUUID:andSlot:"), uuid, (long)slot);
+	if (!ctx) return nil;
+	int dataSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	BOOL present = slot_present(slot);
+	((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setLabelID:"), slot_label_id(slot));
+	((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setLabel:"), slot_default_label(slot));
+	((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setPhoneNumber:"), @"");
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setIsSimPresent:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setIsSimGood:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setIsSimHidden:"), NO);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setIsSimDataOnly:"), NO);
+	((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setUserDataPreferred:"), @(slot == dataSlot));
+	((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setUserDefaultVoice:"), @(slot == 1));
+	return ctx;
 }
 
-static id
-ps_spec_value(Class spCls, NSString *name, id target, SEL getter)
+static int
+ctx_slot(id ctx)
 {
-	SEL sel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-	/* PSTitleValueCell = 4 */
-	return ((id (*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(
-	    spCls, sel, name, target, NULL, getter, Nil, 4, Nil);
-}
-
-static id
-ps_spec_button(Class spCls, NSString *name, id target, SEL action)
-{
-	SEL sel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-	/* PSButtonCell = 13 */
-	id sp = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(
-	    spCls, sel, name, target, NULL, NULL, Nil, 13, Nil);
-	SEL setAct = sel_registerName("setButtonAction:");
-	if (sp && [sp respondsToSelector:setAct]) {
-		((void (*)(id, SEL, SEL))objc_msgSend)(sp, setAct, action);
+	if (!ctx) return 1;
+	if ([ctx respondsToSelector:sel_registerName("slotID")]) {
+		long s = ((long (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("slotID"));
+		if (s == 1 || s == 2) return (int)s;
 	}
-	return sp;
+	return 1;
 }
 
 static id
-dc_get_data_enabled(id self __unused, SEL _cmd __unused, id spec __unused)
+make_sim_hw(int slot)
 {
-	return @(sc_get_int("kern.darwin.cellular_data_enabled", 1) != 0);
+	Class hwCls = objc_getClass("CTSimHardwareInfo");
+	if (!hwCls) return nil;
+	/* hardwareType = 1 (CTSimHardwareTypePhysical); no eSIM on this device */
+	return ((id (*)(id, SEL, long, long))objc_msgSend)(
+	    [hwCls alloc], sel_registerName("initWithHardwareInfo:simLocation:"), 1L, (long)slot);
 }
 
-static void
-dc_set_data_enabled(id self, SEL _cmd __unused, id value, id spec __unused)
+static id
+make_plan_item(int slot)
 {
-	int on = [value boolValue] ? 1 : 0;
-	int rc = sc_set_int("kern.darwin.cellular_data_enabled", on);
-	cell_log("Settings Cellular Data -> %d (rc=%d)", on, rc);
-	SEL rel = sel_registerName("reloadSpecifiers");
-	if ([self respondsToSelector:rel]) {
-		((void (*)(id, SEL))objc_msgSend)(self, rel);
+	Class piCls = objc_getClass("CTCellularPlanItem");
+	Class lblCls = objc_getClass("CTUserLabel");
+	if (!piCls || !lblCls) return nil;
+	NSString *lblName = slot_default_label(slot);
+	id uLbl = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+	    [lblCls alloc], sel_registerName("initWithKey:label:labelId:"), lblName, lblName, slot_label_id(slot));
+	SEL initSel = sel_registerName("initWithIccid:uuid:name:phoneNumber:cachedPhoneNumber:label:isLocalTransferToeSIMSupported:isTransferred:transferredStatus:transferredToDeviceDisplayName:supportedTransferOption:settingsMode:");
+	NSString *slotKey = [NSString stringWithFormat:@"darwin-slot-%d", slot];
+	id item = ((id (*)(id, SEL, id, id, id, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
+	    [piCls alloc], initSel,
+	    slotKey, slot_uuid_str(slot), slot_op_name(slot), @"", @"", uLbl,
+	    NO, NO, 0L, nil, 0UL, 2L); /* settingsMode = 2 (displayed in SIMs list!) */
+	if (!item) return nil;
+	int dataSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	BOOL isData = (slot == dataSlot);
+	BOOL present = slot_present(slot);
+	((void (*)(id, SEL, long))objc_msgSend)(item, sel_registerName("setType:"), 1L); /* Removable physical SIM */
+	((void (*)(id, SEL, long))objc_msgSend)(item, sel_registerName("setSimLocation:"), (long)slot);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setIsSelectable:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setShouldDisplay:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setIsSimStateValid:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setIsActiveDataPlan:"), isData);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(item, sel_registerName("setIsDefaultVoice:"), slot == 1);
+	((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setIsSelectedOverride:"), @(present));
+	return item;
+}
+
+static int
+plan_item_slot(id item)
+{
+	if (!item) return 1;
+	if ([item respondsToSelector:sel_registerName("uuid")]) {
+		id u = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("uuid"));
+		if ([u isKindOfClass:[NSString class]] && [(NSString *)u hasSuffix:@"2"]) return 2;
 	}
+	return 1;
 }
 
-static void
-dc_select_sim1(id self, SEL _cmd __unused, id spec __unused)
+static id
+make_data_status(int slot)
 {
-	int rc = sc_set_int("kern.darwin.cellular_data_slot", 1);
-	cell_log("Settings active data SIM -> 1 (rc=%d)", rc);
-	SEL rel = sel_registerName("reloadSpecifiers");
-	if ([self respondsToSelector:rel]) {
-		((void (*)(id, SEL))objc_msgSend)(self, rel);
+	Class dsCls = objc_getClass("CTDataStatus");
+	if (!dsCls) return nil;
+	id ds = [[dsCls alloc] init];
+	if (!ds) return nil;
+	int dataSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	int dataOn = sc_get_int("kern.darwin.cellular_data_enabled", 1) != 0;
+	int r = slot_radio(slot);
+	BOOL present = slot_present(slot);
+	int ind = 0, tech = 0;
+	switch (r) {
+	case 4:  ind = 1; tech = 0; break;  /* 2G / GSM */
+	case 5:  ind = 3; tech = 2; break;  /* 3G / UTRAN */
+	case 8:  ind = 7; tech = 7; break;  /* 4G / LTE */
+	case 12: ind = 8; tech = 10; break; /* 5G / NR */
+	default: break;
 	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ds, sel_registerName("setAttached:"), present && dataOn && (slot == dataSlot));
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ds, sel_registerName("setDataSim:"), slot == dataSlot);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ds, sel_registerName("setCellularDataPossible:"), present);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ds, sel_registerName("setInHomeCountry:"), YES);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(ds, sel_registerName("setRoamAllowed:"), NO);
+	((void (*)(id, SEL, int))objc_msgSend)(ds, sel_registerName("setIndicator:"), ind);
+	((void (*)(id, SEL, int))objc_msgSend)(ds, sel_registerName("setRadioTechnology:"), tech);
+	return ds;
 }
 
-static void
-dc_select_sim2(id self, SEL _cmd __unused, id spec __unused)
+static NSString *
+ct_sim_status_str(BOOL ready)
 {
-	int rc = sc_set_int("kern.darwin.cellular_data_slot", 2);
-	cell_log("Settings active data SIM -> 2 (rc=%d)", rc);
-	SEL rel = sel_registerName("reloadSpecifiers");
-	if ([self respondsToSelector:rel]) {
-		((void (*)(id, SEL))objc_msgSend)(self, rel);
+	static NSString *readyStr, *absentStr;
+	if (!readyStr) {
+		void *p1 = dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusReady");
+		void *p2 = dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
+		readyStr = p1 ? *(__unsafe_unretained NSString *const *)p1 : @"kCTSIMSupportSIMStatusReady";
+		absentStr = p2 ? *(__unsafe_unretained NSString *const *)p2 : @"kCTSIMSupportSIMStatusNotInserted";
 	}
+	return ready ? readyStr : absentStr;
 }
 
-static id
-dc_val_sim1(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	if (!sc_get_int("kern.darwin.cellular_up", 0) && !sc_get_int("kern.darwin.cellular_registered", 0))
-		return @"No Service";
-	NSString *op = sc_get_str("kern.darwin.cellular_operator");
-	int r = sc_get_int("kern.darwin.cellular_radio", 0);
-	int dbm = sc_get_int("kern.darwin.cellular_dbm", 0);
-	int bars = sc_get_int("kern.darwin.cellular_bars", 0);
-	return [NSString stringWithFormat:@"%@ • %@ • %d dBm (%@)",
-	    op.length ? op : @"Searching", radio_label(r), dbm, bars_str(bars)];
-}
+static BOOL ps_yes(id self __unused, SEL _cmd __unused) { return YES; }
+static BOOL ps_no(id self __unused, SEL _cmd __unused) { return NO; }
+static BOOL ps_no_arg1(id self __unused, SEL _cmd __unused, id a __unused) { return NO; }
+static id ps_nil(id self __unused, SEL _cmd __unused) { return nil; }
+static id ps_empty_arr(id self __unused, SEL _cmd __unused) { return @[]; }
 
-static id
-dc_val_sim2(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	if (!sc_get_int("kern.darwin.cellular_up_2", 0) && !sc_get_int("kern.darwin.cellular_registered_2", 0))
-		return @"No Service";
-	NSString *op = sc_get_str("kern.darwin.cellular_operator_2");
-	int r = sc_get_int("kern.darwin.cellular_radio_2", 0);
-	int dbm = sc_get_int("kern.darwin.cellular_dbm_2", 0);
-	int bars = sc_get_int("kern.darwin.cellular_bars_2", 0);
-	return [NSString stringWithFormat:@"%@ • %@ • %d dBm (%@)",
-	    op.length ? op : @"Searching", radio_label(r), dbm, bars_str(bars)];
-}
+/* ---- PSSimStatusCache hooks ---- */
 
-static id
-dc_val_ip(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	NSString *ip = sc_get_str("kern.darwin.cellular_ip");
-	return ip.length ? ip : @"Disconnected";
-}
-
-static id
-dc_val_dns(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	NSString *dns = sc_get_str("kern.darwin.cellular_dns");
-	return dns.length ? dns : @"—";
-}
-
-static id
-dc_val_slots(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	NSString *s = sc_get_str("kern.darwin.cellular_slots");
-	return s.length ? s : @"—";
-}
-
-static id
-dc_val_data_slot(id self __unused, SEL _cmd __unused, id spec __unused)
-{
-	int slot = sc_get_int("kern.darwin.cellular_data_slot", 1);
-	return [NSString stringWithFormat:@"SIM %d (%@)", slot, active_op_name()];
-}
-
-static id
-psui_specifiers(id self, SEL _cmd)
-{
-	Class spCls = objc_getClass("PSSpecifier");
-	if (!spCls) return g_orig_psui_specifiers ? g_orig_psui_specifiers(self, _cmd) : @[];
-
-	Ivar ivar = class_getInstanceVariable(objc_getClass("PSListController"), "_specifiers");
-	NSMutableArray *arr = [NSMutableArray array];
-
-	id g0 = ps_spec_group(spCls, @"Cellular Data");
-	[arr addObject:g0];
-	[arr addObject:ps_spec_switch(spCls, @"Cellular Data", self,
-	    sel_registerName("darwinSetDataEnabled:specifier:"), sel_registerName("darwinGetDataEnabled:"))];
-	[arr addObject:ps_spec_value(spCls, @"Active Data SIM", self, sel_registerName("darwinValDataSlot:"))];
-	int curSlot = sc_get_int("kern.darwin.cellular_data_slot", 1);
-	NSString *op1 = sc_get_str("kern.darwin.cellular_operator");
-	NSString *op2 = sc_get_str("kern.darwin.cellular_operator_2");
-	[arr addObject:ps_spec_button(spCls,
-	    [NSString stringWithFormat:@"%@Use SIM 1 for Data%@", curSlot == 1 ? @"✓ " : @"", op1.length ? [NSString stringWithFormat:@" (%@)", op1] : @""],
-	    self, sel_registerName("darwinSelectSim1:"))];
-	[arr addObject:ps_spec_button(spCls,
-	    [NSString stringWithFormat:@"%@Use SIM 2 for Data%@", curSlot == 2 ? @"✓ " : @"", op2.length ? [NSString stringWithFormat:@" (%@)", op2] : @""],
-	    self, sel_registerName("darwinSelectSim2:"))];
-
-	id g1 = ps_spec_group(spCls, @"SIMs");
-	[arr addObject:g1];
-	[arr addObject:ps_spec_value(spCls, @"SIM Slots", self, sel_registerName("darwinValSlots:"))];
-	[arr addObject:ps_spec_value(spCls, @"SIM 1", self, sel_registerName("darwinValSim1:"))];
-	[arr addObject:ps_spec_value(spCls, @"SIM 2", self, sel_registerName("darwinValSim2:"))];
-
-	id g2 = ps_spec_group(spCls, @"Data Connection (en1)");
-	[arr addObject:g2];
-	[arr addObject:ps_spec_value(spCls, @"IPv4 Address", self, sel_registerName("darwinValIP:"))];
-	[arr addObject:ps_spec_value(spCls, @"DNS", self, sel_registerName("darwinValDNS:"))];
-
-	if (ivar) object_setIvar(self, ivar, arr);
-	return arr;
-}
-
-static BOOL
-ps_bool_yes(id self __unused, SEL _cmd __unused) { return YES; }
-
-static BOOL
-ps_bool_no(id self __unused, SEL _cmd __unused) { return NO; }
-
-static BOOL
-ps_is_any_sim(id self __unused, SEL _cmd __unused) { return any_sim_up(); }
-
-static BOOL
-ps_is_active_slot(id self __unused, SEL _cmd __unused, long slot)
+static BOOL sc_any_sim(id self __unused, SEL _cmd __unused) { return any_sim_up(); }
+static BOOL sc_missing_sim(id self __unused, SEL _cmd __unused) { return !any_sim_up(); }
+static BOOL sc_is_active_slot(id self __unused, SEL _cmd __unused, long slot)
 {
 	return slot == sc_get_int("kern.darwin.cellular_data_slot", 1);
 }
+
+static id
+sc_sub_contexts(id self __unused, SEL _cmd __unused)
+{
+	NSMutableArray *arr = [NSMutableArray array];
+	for (int slot = 1; slot <= 2; slot++) {
+		if (slot_present(slot)) {
+			id c = make_sub_ctx(slot);
+			if (c) [arr addObject:c];
+		}
+	}
+	return arr;
+}
+
+static id
+sc_sub_contexts_lock(id self, SEL _cmd __unused, BOOL lock __unused)
+{
+	return sc_sub_contexts(self, _cmd);
+}
+
+static id
+sc_active_data_ctx(id self __unused, SEL _cmd __unused)
+{
+	int ds = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	if (!slot_present(ds)) ds = slot_present(1) ? 1 : (slot_present(2) ? 2 : 0);
+	return ds ? make_sub_ctx(ds) : nil;
+}
+
+static id
+sc_default_voice_ctx(id self __unused, SEL _cmd __unused)
+{
+	int vs = slot_present(1) ? 1 : (slot_present(2) ? 2 : 0);
+	return vs ? make_sub_ctx(vs) : nil;
+}
+
+static id
+sc_sim_status(id self __unused, SEL _cmd __unused, id ctx)
+{
+	return ct_sim_status_str(slot_present(ctx_slot(ctx)));
+}
+
+static id
+sc_sim_hw_info(id self __unused, SEL _cmd __unused, id ctx)
+{
+	return make_sim_hw(ctx_slot(ctx));
+}
+
+/* ---- PSUICellularPlanManagerCache hooks ---- */
+
+static BOOL pm_has_subs(id self __unused, SEL _cmd __unused) { return any_sim_up(); }
+static BOOL pm_multi_data(id self __unused, SEL _cmd __unused) { return slot_present(1) && slot_present(2); }
+
+static id
+pm_plan_items(id self __unused, SEL _cmd __unused)
+{
+	NSMutableArray *arr = [NSMutableArray array];
+	for (int slot = 1; slot <= 2; slot++) {
+		if (slot_present(slot)) {
+			id it = make_plan_item(slot);
+			if (it) [arr addObject:it];
+		}
+	}
+	return arr;
+}
+
+static id
+pm_selected_item(id self __unused, SEL _cmd __unused)
+{
+	int ds = sc_get_int("kern.darwin.cellular_data_slot", 1);
+	if (!slot_present(ds)) ds = slot_present(1) ? 1 : (slot_present(2) ? 2 : 0);
+	return ds ? make_plan_item(ds) : nil;
+}
+
+static id
+pm_item_for_ctx(id self __unused, SEL _cmd __unused, id ctx)
+{
+	int slot = ctx_slot(ctx);
+	return slot_present(slot) ? make_plan_item(slot) : nil;
+}
+
+static id
+pm_ctx_for_item(id self __unused, SEL _cmd __unused, id item, id cached __unused)
+{
+	int slot = plan_item_slot(item);
+	return slot_present(slot) ? make_sub_ctx(slot) : nil;
+}
+
+static id
+pm_plan_from_ref(id self __unused, SEL _cmd __unused, id ref)
+{
+	if (!ref) return nil;
+	int slot = 1;
+	if ([ref respondsToSelector:sel_registerName("iccid")]) {
+		id ic = ((id (*)(id, SEL))objc_msgSend)(ref, sel_registerName("iccid"));
+		if ([ic isKindOfClass:[NSString class]] && [(NSString *)ic hasSuffix:@"2"]) slot = 2;
+	}
+	return slot_present(slot) ? make_plan_item(slot) : nil;
+}
+
+static void
+pm_set_selected_item(id self __unused, SEL _cmd __unused, id item)
+{
+	int slot = plan_item_slot(item);
+	int rc = sc_set_int("kern.darwin.cellular_data_slot", slot);
+	cell_log("PSUICellularPlanManagerCache setSelectedPlanItem -> slot %d (rc=%d)", slot, rc);
+}
+
+/* ---- PSUICoreTelephonyDataCache hooks ---- */
+
+static BOOL dc_is_data_enabled(id self __unused, SEL _cmd __unused)
+{
+	return sc_get_int("kern.darwin.cellular_data_enabled", 1) != 0;
+}
+
+static void
+dc_set_data_enabled(id self __unused, SEL _cmd __unused, BOOL enabled)
+{
+	int rc = sc_set_int("kern.darwin.cellular_data_enabled", enabled ? 1 : 0);
+	cell_log("PSUICoreTelephonyDataCache setCellularDataEnabled -> %d (rc=%d)", enabled ? 1 : 0, rc);
+}
+
+static id
+dc_get_data_status(id self __unused, SEL _cmd __unused, id ctx)
+{
+	return make_data_status(ctx_slot(ctx));
+}
+
+/* ---- PSUICoreTelephonyRegistrationCache / CarrierBundleCache hooks ---- */
+
+static id
+rc_op_name(id self __unused, SEL _cmd __unused, id ctx)
+{
+	return slot_op_name(ctx_slot(ctx));
+}
+
+static id
+cb_active_carrier(id self __unused, SEL _cmd __unused)
+{
+	return active_op_name();
+}
+
+/* ---- PSUICellularController hooks (native specifiers preserved!) ---- */
+
+static id (*g_orig_psui_specifiers)(id, SEL);
+static void (*g_orig_ps_add_spec)(id, SEL, id, id);
+
+static void
+safe_ps_add_spec(id self, SEL _cmd, id spec, id group)
+{
+	if (!spec) {
+		cell_log("guarded nil ps_addSpecifier:toGroup: (group=%s)",
+		    group ? [[group description] UTF8String] : "(null)");
+		return;
+	}
+	if (g_orig_ps_add_spec) g_orig_ps_add_spec(self, _cmd, spec, group);
+}
+
+static BOOL
+ps_dual_sim_plans(id self __unused, SEL _cmd __unused)
+{
+	return slot_present(1) && slot_present(2);
+}
+
+static id
+ps_active_carrier(id self __unused, SEL _cmd __unused)
+{
+	return active_op_name();
+}
+
+static id
+ps_active_label(id self __unused, SEL _cmd __unused)
+{
+	return slot_default_label(sc_get_int("kern.darwin.cellular_data_slot", 1));
+}
+
+static id
+ps_data_options_detail(id self __unused, SEL _cmd __unused, id spec __unused)
+{
+	return @"Roaming Off";
+}
+
+static id
+ps_tethering_status(id self __unused, SEL _cmd __unused, id spec __unused)
+{
+	return @"Off";
+}
+
+static id
+psui_specifiers_native(id self, SEL _cmd)
+{
+	cell_log("native PSUICellularController specifiers enter");
+	id res = @[];
+	@try {
+		res = g_orig_psui_specifiers ? g_orig_psui_specifiers(self, _cmd) : @[];
+	} @catch (NSException *ex) {
+		cell_log("native specifiers exception: %s: %s",
+		    ex.name ? [ex.name UTF8String] : "?",
+		    ex.reason ? [ex.reason UTF8String] : "?");
+		return @[];
+	}
+	if ([res isKindOfClass:[NSArray class]]) {
+		NSArray *arr = (NSArray *)res;
+		cell_log("native PSUICellularController returned %lu specifiers", (unsigned long)arr.count);
+		for (NSUInteger i = 0; i < arr.count && i < 30; i++) {
+			id sp = arr[i];
+			NSString *nm = [sp respondsToSelector:sel_registerName("name")] ?
+			    ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("name")) : nil;
+			NSString *ident = [sp respondsToSelector:sel_registerName("identifier")] ?
+			    ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("identifier")) : nil;
+			cell_log("  spec[%lu]: name=%s id=%s", (unsigned long)i,
+			    nm ? [nm UTF8String] : "(null)",
+			    ident ? [ident UTF8String] : "(null)");
+		}
+	}
+	return res;
+}
+
+static void
+set_imp(Class cls, const char *selName, IMP imp)
+{
+	if (!cls) return;
+	Method m = class_getInstanceMethod(cls, sel_registerName(selName));
+	if (m) method_setImplementation(m, imp);
+}
+
+static int g_pref_hooked;
 
 static void
 try_hook_prefs(void *ctx)
 {
 	int retry = (int)(uintptr_t)ctx;
 	if (g_pref_hooked) return;
+	if (retry == 0) {
+		dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+		dlopen("/System/Library/PrivateFrameworks/CellularPlanManager.framework/CellularPlanManager", RTLD_LAZY);
+		dlopen("/System/Library/PrivateFrameworks/SettingsCellular.framework/SettingsCellular", RTLD_LAZY);
+		dlopen("/System/Library/PrivateFrameworks/SettingsCellularUI.framework/SettingsCellularUI", RTLD_LAZY);
+		dlopen("/System/Library/PreferenceBundles/SettingsCellular.bundle/SettingsCellular", RTLD_LAZY);
+	}
+
 	Class psCls = objc_getClass("PSUICellularController");
 	Class simCls = objc_getClass("PSSimStatusCache");
-	if (psCls) {
-		class_addMethod(psCls, sel_registerName("darwinGetDataEnabled:"), (IMP)dc_get_data_enabled, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinSetDataEnabled:specifier:"), (IMP)dc_set_data_enabled, "v@:@@");
-		class_addMethod(psCls, sel_registerName("darwinSelectSim1:"), (IMP)dc_select_sim1, "v@:@");
-		class_addMethod(psCls, sel_registerName("darwinSelectSim2:"), (IMP)dc_select_sim2, "v@:@");
-		class_addMethod(psCls, sel_registerName("darwinValSim1:"), (IMP)dc_val_sim1, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinValSim2:"), (IMP)dc_val_sim2, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinValIP:"), (IMP)dc_val_ip, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinValDNS:"), (IMP)dc_val_dns, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinValSlots:"), (IMP)dc_val_slots, "@@:@");
-		class_addMethod(psCls, sel_registerName("darwinValDataSlot:"), (IMP)dc_val_data_slot, "@@:@");
-		Method m;
-		if ((m = class_getInstanceMethod(psCls, sel_registerName("specifiers")))) {
-			g_orig_psui_specifiers = (id (*)(id, SEL))method_getImplementation(m);
-			method_setImplementation(m, (IMP)psui_specifiers);
-		}
-		if ((m = class_getInstanceMethod(psCls, sel_registerName("shouldCellularDataSpecifiersBeEnabled"))))
-			method_setImplementation(m, (IMP)ps_bool_yes);
-		if ((m = class_getInstanceMethod(psCls, sel_registerName("shouldShowNoSIMsOrActivatePlansUI"))))
-			method_setImplementation(m, (IMP)ps_bool_no);
-		g_pref_hooked = 1;
-		cell_log("hooked PSUICellularController (try=%d)", retry);
-	}
+	Class pmCls = objc_getClass("PSUICellularPlanManagerCache");
+	Class dcCls = objc_getClass("PSUICoreTelephonyDataCache");
+	Class rcCls = objc_getClass("PSUICoreTelephonyRegistrationCache");
+	Class cbCls = objc_getClass("PSUICoreTelephonyCarrierBundleCache");
+
 	if (simCls) {
-		Method m;
-		if ((m = class_getInstanceMethod(simCls, sel_registerName("isDualSimCapable"))))
-			method_setImplementation(m, (IMP)ps_bool_yes);
-		if ((m = class_getInstanceMethod(simCls, sel_registerName("isAnySimPresent"))))
-			method_setImplementation(m, (IMP)ps_is_any_sim);
-		if ((m = class_getInstanceMethod(simCls, sel_registerName("isSlotActiveDataSlot:"))))
-			method_setImplementation(m, (IMP)ps_is_active_slot);
+		set_imp(simCls, "isDualSimCapable", (IMP)ps_yes);
+		set_imp(simCls, "isAnySimPresent", (IMP)sc_any_sim);
+		set_imp(simCls, "isSIMMissing", (IMP)sc_missing_sim);
+		set_imp(simCls, "isEuiccActive", (IMP)ps_no);
+		set_imp(simCls, "isEuiccSimSlotConfigured", (IMP)ps_no);
+		set_imp(simCls, "isESIMUnavailable", (IMP)ps_yes);
+		set_imp(simCls, "supportsDynamicSIMConfiguration", (IMP)ps_no);
+		set_imp(simCls, "isSlotActiveDataSlot:", (IMP)sc_is_active_slot);
+		set_imp(simCls, "subscriptionContexts", (IMP)sc_sub_contexts);
+		set_imp(simCls, "subscriptionContextsHasCacheLock:", (IMP)sc_sub_contexts_lock);
+		set_imp(simCls, "subscriptionsInUse", (IMP)sc_sub_contexts);
+		set_imp(simCls, "currentDataSubscriptionContext", (IMP)sc_active_data_ctx);
+		set_imp(simCls, "activeDataSubscriptionContext", (IMP)sc_active_data_ctx);
+		set_imp(simCls, "defaultVoiceSubscriptionContext", (IMP)sc_default_voice_ctx);
+		set_imp(simCls, "userDefaultVoiceSubscriptionContext", (IMP)sc_default_voice_ctx);
+		set_imp(simCls, "simStatus:", (IMP)sc_sim_status);
+		set_imp(simCls, "simHardwareInfo:", (IMP)sc_sim_hw_info);
 	}
+
+	if (pmCls) {
+		set_imp(pmCls, "hasSubscriptions", (IMP)pm_has_subs);
+		set_imp(pmCls, "isMultipleDataPlanSupportAvailable", (IMP)pm_multi_data);
+		set_imp(pmCls, "planItems", (IMP)pm_plan_items);
+		set_imp(pmCls, "embeddedPlanItems", (IMP)ps_empty_arr);
+		set_imp(pmCls, "danglingPlanItems", (IMP)ps_empty_arr);
+		set_imp(pmCls, "plansPendingTransfer", (IMP)ps_empty_arr);
+		set_imp(pmCls, "selectedPlanItem", (IMP)pm_selected_item);
+		set_imp(pmCls, "planItemForSubscriptionContext:", (IMP)pm_item_for_ctx);
+		set_imp(pmCls, "subscriptionContextForPlanItem:cachedSubscriptionContexts:", (IMP)pm_ctx_for_item);
+		set_imp(pmCls, "planFromReference:", (IMP)pm_plan_from_ref);
+		set_imp(pmCls, "planFromReferenceSafe:", (IMP)pm_plan_from_ref);
+		set_imp(pmCls, "shouldShowAddPlan", (IMP)ps_no);
+		set_imp(pmCls, "shouldShowOldUI", (IMP)ps_no);
+		set_imp(pmCls, "shouldShowNewUI", (IMP)ps_yes);
+		set_imp(pmCls, "shouldShowPlanSelector", (IMP)pm_multi_data);
+		set_imp(pmCls, "isCellularDisabled", (IMP)ps_no);
+		set_imp(pmCls, "isAnyPlanActivating", (IMP)ps_no);
+		set_imp(pmCls, "isSelectedPlanActivating", (IMP)ps_no);
+		set_imp(pmCls, "isCarrierItemFlowSupported", (IMP)ps_no);
+		set_imp(pmCls, "isActivationCodeFlowSupported", (IMP)ps_no);
+		set_imp(pmCls, "isWebUIFlowSupported", (IMP)ps_no);
+		set_imp(pmCls, "isSingleActivationCodeFlowSupported", (IMP)ps_no);
+		set_imp(pmCls, "isAnyLocalFlowTypeSupported", (IMP)ps_no);
+		set_imp(pmCls, "setSelectedPlanItem:", (IMP)pm_set_selected_item);
+		set_imp(pmCls, "setSelectedPlanItemForData:", (IMP)pm_set_selected_item);
+	}
+
+	if (dcCls) {
+		set_imp(dcCls, "isCellularDataEnabled", (IMP)dc_is_data_enabled);
+		set_imp(dcCls, "cellularDataSetting", (IMP)dc_is_data_enabled);
+		set_imp(dcCls, "setCellularDataEnabled:", (IMP)dc_set_data_enabled);
+		set_imp(dcCls, "isAirplaneModeEnabled", (IMP)ps_no);
+		set_imp(dcCls, "getDataStatus:", (IMP)dc_get_data_status);
+		set_imp(dcCls, "getInternationalDataAccessStatus:", (IMP)ps_no_arg1);
+		set_imp(dcCls, "getInternationalDataAccessStatus", (IMP)ps_no);
+		set_imp(dcCls, "hideDataRoaming:", (IMP)ps_no_arg1);
+		set_imp(dcCls, "isDataFallbackEnabled", (IMP)ps_no);
+	}
+
+	if (rcCls) {
+		set_imp(rcCls, "localizedOperatorName:", (IMP)rc_op_name);
+		set_imp(rcCls, "IMSStatusVoice:", (IMP)ps_nil);
+		set_imp(rcCls, "IMSStatusSMS:", (IMP)ps_nil);
+	}
+
+	if (cbCls) {
+		set_imp(cbCls, "carrierName:", (IMP)rc_op_name);
+		set_imp(cbCls, "activeDataCarrierName", (IMP)cb_active_carrier);
+	}
+
+	if (!g_orig_ps_add_spec) {
+		Method am = class_getInstanceMethod([NSMutableArray class], sel_registerName("ps_addSpecifier:toGroup:"));
+		if (am) {
+			g_orig_ps_add_spec = (void (*)(id, SEL, id, id))method_getImplementation(am);
+			method_setImplementation(am, (IMP)safe_ps_add_spec);
+		}
+	}
+
+	if (psCls) {
+		Method m = class_getInstanceMethod(psCls, sel_registerName("specifiers"));
+		if (m) {
+			g_orig_psui_specifiers = (id (*)(id, SEL))method_getImplementation(m);
+			method_setImplementation(m, (IMP)psui_specifiers_native);
+		}
+		set_imp(psCls, "shouldCellularDataSpecifiersBeEnabled", (IMP)ps_yes);
+		set_imp(psCls, "shouldShowNoSIMsOrActivatePlansUI", (IMP)ps_no);
+		set_imp(psCls, "isCellularDisabled", (IMP)ps_no);
+		set_imp(psCls, "deviceIsDualSIMCapableAndPlansExist", (IMP)ps_dual_sim_plans);
+		set_imp(psCls, "eSIMExistsInSubscriptionContexts", (IMP)ps_no);
+		set_imp(psCls, "shouldShowAddPlanButton", (IMP)ps_no);
+		set_imp(psCls, "shouldShowCrossPlatformTransferOption", (IMP)ps_no);
+		set_imp(psCls, "shouldShowPendingInstallPlan", (IMP)ps_no);
+		set_imp(psCls, "shouldShowPrivateNetworkPlansList", (IMP)ps_no);
+		set_imp(psCls, "createAddCellularPlanSpecifierIfNeeded", (IMP)ps_nil);
+		set_imp(psCls, "activeDataPlanCarrierName", (IMP)ps_active_carrier);
+		set_imp(psCls, "activeDataPlanLabel", (IMP)ps_active_label);
+		set_imp(psCls, "cellularDataOptionsDetailText:", (IMP)ps_data_options_detail);
+		set_imp(psCls, "getTetheringStatus:", (IMP)ps_tethering_status);
+		g_pref_hooked = 1;
+		cell_log("hooked native SettingsCellularUI caches + PSUICellularController (no eSIM, try=%d)", retry);
+	}
+
 	if (!g_pref_hooked && retry < 60) {
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
 		    dispatch_get_main_queue(), (void *)(uintptr_t)(retry + 1), try_hook_prefs);
@@ -511,6 +1011,7 @@ darwin_cellular_init(void)
 	if (strcmp(prog, "SpringBoard") == 0) {
 		dispatch_async_f(dispatch_get_main_queue(), NULL, try_hook_cc);
 	} else if (strcmp(prog, "Preferences") == 0) {
+		cell_log("loaded in Preferences");
 		dispatch_async_f(dispatch_get_main_queue(), NULL, try_hook_prefs);
 	}
 }
